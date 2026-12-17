@@ -1,0 +1,75 @@
+# mugsim
+
+A desktop stand-in for a PixelMug S1, for trying a Studio project's `mpy/` code
+without the mug. It runs your unmodified `mpy/__main__.py` in desktop Python with
+fake firmware modules, and shows the 32×16 display, the touch area, the clock and
+the device log in a browser page. It needs Python 3.9 or newer and nothing else.
+
+```sh
+git clone https://github.com/kimslawson/mugsim && cd mugsim
+python3 sim.py examples/hello
+# then open http://localhost:8732
+```
+
+Give it your own project's folder (the one with `mpy/` in it) instead of
+`examples/hello`. `pip install .` adds a `mugsim` command that works anywhere.
+
+To make a demo GIF of your app, see [mugreel](https://github.com/kimslawson/mugreel),
+which films apps on the same simulated mug.
+
+Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-12-21T16:00Z`
+(start the UTC clock at a given time), `--no-watch`, and two firmware variants:
+`--palette 16` (only that many palette entries accepted; others raise `ValueError`) and
+`--rgb565` (palette colours stored at 5/6/5-bit precision).
+
+## What you get
+
+- **Display**: the live 32×16 frame, redrawn whenever the app calls `render_graphics()`
+  (directly or through `run()`).
+- **Touch area**: click and hold the pad, or use the space bar. Gestures are recognised
+  like the firmware: a touch of at least 50 ms is a `"click"` (queued 250 ms after
+  release), a second touch within 250 ms makes it a `"double"`, and holding for 1 s
+  exits the app, like the firmware's long-press exit.
+- **Clock**: real time, or ×10 to ×3600. Ticks, sleeps, `run()` frame pacing and
+  `time.gmtime()` all follow the virtual clock, so a one-minute update loop runs once
+  a second at ×60. **Set** jumps the UTC clock (like the firmware syncing time) and
+  **Now** returns it to the real time.
+- **Tilt**: drag the round pad under the mug to tip it any amount up to 30°, or hold the
+  arrow keys (or the tilt buttons) to tip it 25°: ← / → rim to the left / right (pitch),
+  ↑ / ↓ rim away from / toward you (roll). Let go and it stands level. Apps read it through the fake `g_sensor`.
+- **Log**: everything the app prints, plus tracebacks, stamped with device UTC time.
+- **Redeploy on save**: changing anything under `mpy/` restarts the app, like
+  Studio's Restart agent with auto-run on. **Restart** and **Stop** do it by hand.
+
+## Simulated APIs
+
+| Module | Covered |
+| --- | --- |
+| `micropyxel` | `init`, `destroy`, constants, `cls`, `pget`, `pset`, `line`, `rect(b)`, `circ(b)`, `elli(b)`, `tri(b)`, `fill`, `text` (built-in font only), `clip`, `camera`, `dither`, `pal`, `color_rgb`, `set_color`, `set_palette` (255 entries by default), `render_graphics`, `run`, `quit`, `frame_count`, `on`/`off`/`emit`/`events`/`state` |
+| `mpy_button` | `get`, `get_event`, `clear`, `available`, `is_pressed`, `stats` |
+| `time` | `gmtime`, `localtime` (= UTC, like the device), `mktime`, `time`, `sleep`, `sleep_ms`, `sleep_us`, `ticks_ms`, `ticks_us`, `ticks_diff`, `ticks_add` |
+| `requests` / `urequests` | `request`, `get`, `post`, … with `status_code`, `text`, `content`, `json()`, `close()`: real network calls through urllib (HTTP/1.1, unlike the device's HTTP/1.0) |
+| `g_sensor` | `init`, `deinit`, `is_ready`, `get_euler`, `get_attitude`, `get_accel` from the tilt controls (pitch + = rim to the left, roll + = rim away, as on the mug); `get_gyro` and `get_quaternion` at rest; no events |
+| `esp32` | `NVS` only (`set_blob` / `get_blob`, `set_i32` / `get_i32`, `erase_key`, `commit`): kept in memory, survives app restarts and redeploys while mugsim runs |
+| `micropython` | `const` and no-op decorators |
+| `gc`, `sys` | `gc.mem_free()` (reports a fixed 8 MB), `sys.print_exception()` |
+
+Each run starts from a fresh temporary copy of `mpy/`, like Studio uploading it to
+the mug, so files the app writes (caches, recordings) never land in your project.
+
+Any other `micropyxel` call (images, tilemaps, sound, BDF fonts) raises
+`NotImplementedError` naming the call. Audio Service, PixelDust, BLE and
+networking modules are not simulated.
+
+## What it can't tell you
+
+- **Speed and memory**: desktop Python is far faster than the mug and has far more
+  memory. Watch the real device log in Studio for timings and `gc.mem_free()`.
+- **MicroPython differences**: this is CPython, so code that works here can still
+  hit a missing feature on the device (and vice versa). Floats here are double precision.
+- **The Bot / WebApp side** isn't involved; only `mpy/` runs.
+- **The time epoch**: `time.time()` returns Unix seconds; check the device if your app
+  relies on the epoch.
+
+It never writes into your project: bytecode caching is turned off so no
+`__pycache__` lands in `mpy/` (Studio would upload it to the mug).

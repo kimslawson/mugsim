@@ -1,0 +1,329 @@
+"""mugsim - run a PixelMug Studio project's MPY code on your Mac.
+
+    python3 mugsim/sim.py <project dir> [--port 8732] [--speed 1] [--start 2026-12-21T16:00Z] [--no-watch]
+                          [--palette 255] [--rgb565]
+
+Open http://localhost:8732 for the live 32x16 display, the touch area (click or
+hold the pad, or use the space bar), clock speed controls and the device log.
+Editing files under <project>/mpy restarts the app automatically (like Studio's
+Restart agent with auto-run on).
+"""
+import argparse
+import builtins
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time as real_time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True  # never leave __pycache__ in mpy/ (Studio would upload it)
+sys.path.insert(0, HERE)
+import fakes  # noqa: E402
+
+REAL_TIME_MODULE = sys.modules["time"]
+SHADOWED = ("micropyxel", "mpy_button", "micropython", "time", "requests", "urequests", "esp32",
+            "g_sensor")
+
+
+# --------------------------------------------------------------------------- log
+
+class Log:
+    """Ring buffer of device-log lines, stamped with the virtual UTC time."""
+
+    def __init__(self, clock, size=2000):
+        self.clock = clock
+        self.lines = []
+        self.seq = 0
+        self.size = size
+        self.lock = threading.Lock()
+
+    def add(self, text, kind="app"):
+        stamp = dt.datetime.fromtimestamp(self.clock.epoch(), dt.timezone.utc).strftime("%H:%M:%S")
+        with self.lock:
+            for line in str(text).rstrip("\n").split("\n"):
+                self.seq += 1
+                self.lines.append({"seq": self.seq, "t": stamp, "kind": kind, "text": line})
+            del self.lines[:-self.size]
+        sys.__stdout__.write("[%s] %s\n" % (stamp, text.rstrip("\n")))
+
+    def since(self, seq):
+        with self.lock:
+            return [line for line in self.lines if line["seq"] > seq], self.seq
+
+
+class AppStdout:
+    """Sends prints from the app thread to the device log; others pass through."""
+
+    def __init__(self, runner):
+        self.runner = runner
+        self.buf = {}
+
+    def write(self, s):
+        t = threading.current_thread()
+        session = self.runner.session
+        if session is None or t is not session.thread:
+            return sys.__stdout__.write(s)
+        b = self.buf.get(t, "") + s
+        while "\n" in b:
+            line, b = b.split("\n", 1)
+            self.runner.log.add(line)
+        self.buf[t] = b
+        return len(s)
+
+    def flush(self):
+        sys.__stdout__.flush()
+
+
+# --------------------------------------------------------------------------- runner
+
+class Runner:
+    def __init__(self, project, clock, palette_size=fakes.PALETTE_SIZE, rgb565=False):
+        self.palette_size, self.rgb565 = palette_size, rgb565
+        self.tilt = [0.0, 0.0]  # [pitch, roll] degrees, from the arrow keys / tilt buttons
+        self.nvs = {}  # simulated NVS: survives app restarts, like the real one survives redeploys
+        self.mpy = os.path.join(os.path.abspath(project), "mpy")
+        if not os.path.isfile(os.path.join(self.mpy, "__main__.py")):
+            raise SystemExit("No mpy/__main__.py in %s" % project)
+        self.clock = clock
+        self.log = Log(clock)
+        self.session = None
+        self.status = "stopped"
+        self.lock = threading.Lock()
+        fakes.install_global_shims()
+        sys.stdout = AppStdout(self)
+
+    def start(self):
+        with self.lock:
+            self._stop_locked("restart")
+            session = fakes.Session(self.clock, self.palette_size, self.rgb565)
+            session.button.on_long_press = lambda: self.stop("long press (firmware exit)")
+            self.session = session
+            t = threading.Thread(target=self._run, args=(session,), daemon=True, name="mpy-app")
+            session.thread = t
+            self.status = "running"
+            t.start()
+
+    def stop(self, reason="stopped"):
+        with self.lock:
+            self._stop_locked(reason)
+
+    def _stop_locked(self, reason):
+        s = self.session
+        if s is None or s.thread is None or not s.thread.is_alive():
+            return
+        s.stop_reason = reason
+        s.thread.join(timeout=3)
+        if s.thread.is_alive():
+            self.log.add("App did not stop within 3 s (busy loop without sleep?)", "sim")
+
+    def _run(self, session):
+        self.log.add("Program started (%s)" % self.mpy, "sim")
+        before = set(sys.modules)
+        sys.modules["micropyxel"] = fakes.make_micropyxel(session)
+        sys.modules["mpy_button"] = session.button.module()
+        sys.modules["micropython"] = fakes.make_micropython()
+        sys.modules["requests"] = sys.modules["urequests"] = fakes.make_requests(session)
+        sys.modules["esp32"] = fakes.make_esp32(self.nvs)
+        sys.modules["g_sensor"] = fakes.make_g_sensor(session, self.tilt)
+        sys.modules["time"] = fakes.make_time(session)
+        # Run from a fresh copy of mpy/, like Studio uploading it to the mug: files the
+        # app writes (caches, recordings) land in the copy, never in the project.
+        workdir = tempfile.mkdtemp(prefix="mugsim-app-")
+        shutil.copytree(self.mpy, workdir, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__", ".*"))
+        sys.path.insert(0, workdir)
+        os.chdir(workdir)  # the device runs with cwd = app root
+        status = "exited"
+        try:
+            path = os.path.join(workdir, "__main__.py")
+            with open(path) as fh:
+                code = compile(fh.read(), path, "exec")
+            exec(code, {"__name__": "__main__", "__file__": "/__main__.py", "__builtins__": builtins})
+            self.log.add("Program finished", "sim")
+        except fakes.AppStopped as e:
+            status = "stopped: %s" % e
+            self.log.add("App stopped: %s" % e, "sim")
+        except SystemExit as e:
+            self.log.add("Program exited (%s)" % e, "sim")
+        except BaseException:
+            status = "crashed"
+            self.log.add(traceback.format_exc(), "error")
+        finally:
+            sys.path.remove(workdir)
+            os.chdir(HERE)
+            shutil.rmtree(workdir, ignore_errors=True)
+            for name in set(sys.modules) - before:
+                sys.modules.pop(name, None)
+            for name in SHADOWED:
+                sys.modules.pop(name, None)
+            sys.modules["time"] = REAL_TIME_MODULE
+            if self.session is session:
+                self.status = status
+
+
+def watch(runner, interval=1.0):
+    def snapshot():
+        out = {}
+        for root, dirs, files in os.walk(runner.mpy):
+            dirs[:] = [d for d in dirs if d != "__pycache__" and not d.startswith(".")]
+            for f in files:
+                if f.endswith(".pyc") or f.startswith("."):
+                    continue
+                p = os.path.join(root, f)
+                try:
+                    out[p] = os.stat(p).st_mtime
+                except OSError:
+                    pass
+        return out
+
+    last = snapshot()
+    while True:
+        real_time.sleep(interval)
+        now = snapshot()
+        if now != last:
+            last = now
+            runner.log.add("mpy/ changed - redeploying", "sim")
+            runner.start()
+
+
+def ticker(runner):
+    while True:
+        s = runner.session
+        if s is not None:
+            s.button.tick()
+        real_time.sleep(0.02)
+
+
+# --------------------------------------------------------------------------- http
+
+def make_handler(runner, ui_path):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _json(self, obj, code=200):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path, _, query = self.path.partition("?")
+            if path in ("/", "/index.html"):
+                with open(ui_path, "rb") as fh:
+                    body = fh.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/state":
+                params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+                since = int(params.get("since", 0))
+                fv = int(params.get("fv", -1))
+                s = runner.session
+                lines, seq = runner.log.since(since)
+                out = {"status": runner.status, "speed": runner.clock.speed,
+                       "epoch": runner.clock.epoch(), "logs": lines, "logseq": seq,
+                       "project": os.path.basename(os.path.dirname(runner.mpy)),
+                       "pressed": bool(s and s.button.pressed), "fv": -1}
+                if s is not None:
+                    with s.frame_lock:
+                        out["fv"] = s.frame_version
+                        if s.frame_version != fv:
+                            out["frame"] = s.frame.hex()
+                self._json(out)
+                return
+            self._json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                body = {}
+            s = runner.session
+            if self.path == "/touch":
+                if s is not None:
+                    (s.button.press if body.get("down") else s.button.release)()
+                self._json({"ok": True})
+            elif self.path == "/tilt":
+                runner.tilt[0] = max(-90.0, min(90.0, float(body.get("pitch", 0))))
+                runner.tilt[1] = max(-90.0, min(90.0, float(body.get("roll", 0))))
+                self._json({"ok": True})
+            elif self.path == "/speed":
+                runner.clock.set_speed(float(body.get("speed", 1)))
+                runner.log.add("Clock speed x%g" % runner.clock.speed, "sim")
+                self._json({"ok": True})
+            elif self.path == "/time":
+                if body.get("now"):
+                    runner.clock.set_epoch(real_time.time())
+                else:
+                    when = dt.datetime.fromisoformat(body["iso"].replace("Z", "+00:00"))
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=dt.timezone.utc)
+                    runner.clock.set_epoch(when.timestamp())
+                runner.log.add("Clock set to %s UTC" % dt.datetime.fromtimestamp(
+                    runner.clock.epoch(), dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "sim")
+                self._json({"ok": True})
+            elif self.path == "/restart":
+                runner.start()
+                self._json({"ok": True})
+            elif self.path == "/stop":
+                runner.stop("stopped from simulator")
+                self._json({"ok": True})
+            else:
+                self._json({"error": "not found"}, 404)
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("project", help="PixelMug Studio project directory (contains mpy/)")
+    ap.add_argument("--port", type=int, default=8732)
+    ap.add_argument("--speed", type=float, default=1.0, help="virtual clock speed multiplier")
+    ap.add_argument("--start", help="start the virtual UTC clock at this ISO time")
+    ap.add_argument("--no-watch", action="store_true", help="don't restart on mpy/ changes")
+    ap.add_argument("--palette", type=int, default=fakes.PALETTE_SIZE,
+                    help="palette entries the fake firmware accepts (e.g. 16)")
+    ap.add_argument("--rgb565", action="store_true", help="store palette colours at RGB565 precision")
+    args = ap.parse_args()
+
+    start = None
+    if args.start:
+        when = dt.datetime.fromisoformat(args.start.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=dt.timezone.utc)
+        start = when.timestamp()
+    clock = fakes.VirtualClock(start, args.speed)
+    runner = Runner(args.project, clock, max(16, min(255, args.palette)), args.rgb565)
+    runner.start()
+    threading.Thread(target=ticker, args=(runner,), daemon=True).start()
+    if not args.no_watch:
+        threading.Thread(target=watch, args=(runner,), daemon=True).start()
+
+    server = ThreadingHTTPServer(("127.0.0.1", args.port),
+                                 make_handler(runner, os.path.join(HERE, "ui.html")))
+    sys.__stdout__.write("mugsim: http://localhost:%d  (project %s)\n" % (args.port, args.project))
+    sys.__stdout__.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        runner.stop("simulator shut down")
+
+
+if __name__ == "__main__":
+    main()

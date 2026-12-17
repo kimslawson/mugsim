@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mugsim</title>
+<style>
+  :root {
+    --bg: #111317; --panel: #1a1d23; --line: #2a2e36; --text: #e6e8eb; --muted: #8b919c;
+    --accent: #6cb6ff; --ok: #5fd38d; --warn: #f2c14e; --err: #ff6b6b;
+    --mug: #e9e6df; --mug-shade: #cfcac0; --screen: #050607;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px;
+           border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  header .project { color: var(--muted); }
+  .pill { margin-left: auto; padding: 3px 10px; border-radius: 999px; font-size: 12px;
+          background: var(--panel); border: 1px solid var(--line); }
+  .pill.running { color: var(--ok); } .pill.crashed { color: var(--err); }
+  .pill.stopped, .pill.exited { color: var(--warn); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; padding: 20px;
+         max-width: 1200px; margin: 0 auto; }
+  @media (max-width: 1050px) { main { grid-template-columns: 1fr; } }
+
+  /* the mug */
+  .stage { display: flex; flex-direction: column; align-items: center; gap: 18px;
+           padding: 28px 70px 28px 16px; min-width: 0; background: var(--panel); border: 1px solid var(--line);
+           border-radius: 14px; }
+  .mug { position: relative; width: min(100%, 640px); padding: 34px 30px 22px; background:
+         linear-gradient(90deg, var(--mug-shade), var(--mug) 18%, var(--mug) 70%, var(--mug-shade));
+         border-radius: 18px 18px 30px 30px; box-shadow: 0 18px 40px rgba(0,0,0,.45); }
+  .mug::after { content: ""; position: absolute; right: -54px; top: 50px; width: 64px; height: 130px;
+                border: 16px solid var(--mug-shade); border-left: none; border-radius: 0 60px 60px 0; }
+  .screen { background: var(--screen); padding: 10px; border-radius: 8px;
+            box-shadow: inset 0 0 0 2px #000, inset 0 0 18px rgba(0,0,0,.9); }
+  canvas { display: block; width: 100%; height: auto; }
+  .pad { margin: 18px auto 0; width: 120px; height: 34px; border-radius: 17px; border: none;
+         background: var(--mug-shade); box-shadow: inset 0 2px 4px rgba(0,0,0,.25);
+         color: #5b5850; font-size: 11px; letter-spacing: .06em; text-transform: uppercase;
+         cursor: pointer; user-select: none; touch-action: none; position: relative; overflow: hidden; }
+  .pad.down { background: #bdb7ab; box-shadow: inset 0 3px 8px rgba(0,0,0,.35); }
+  .pad .hold { position: absolute; left: 0; bottom: 0; height: 3px; width: 0; background: var(--err); }
+  .hint { color: var(--muted); font-size: 12px; text-align: center; }
+  kbd { font: 11px ui-monospace, monospace; padding: 1px 5px; border: 1px solid var(--line);
+        border-radius: 4px; background: var(--bg); }
+
+  /* controls */
+  aside { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted);
+             margin: 0 0 10px; font-weight: 600; }
+  .clock { font: 600 22px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .clock small { display: block; font: 12px -apple-system, sans-serif; color: var(--muted); margin-top: 2px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  button.b { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+             padding: 6px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+  button.b:hover { border-color: var(--accent); }
+  button.b.on { background: var(--accent); color: #08111c; border-color: var(--accent); font-weight: 600; }
+  input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
+          padding: 6px 8px; font: 13px ui-monospace, monospace; flex: 1; min-width: 0; }
+  .tilt { display: flex; gap: 8px; align-items: center; justify-content: center; margin-top: 10px;
+          color: var(--muted); font-size: 12px; }
+  /* Nothing in the row may change size while a tilt is held, so the buttons never move:
+     held buttons keep their weight, and the readout has a fixed-width box. */
+  .tilt button.b.on { background: var(--accent); color: #08111c; font-weight: inherit; }
+  #tiltv { display: inline-block; width: 21ch; text-align: left; white-space: nowrap;
+           font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+  /* tilt pad: drag the knob for any tilt up to TILT_PAD_DEG; let go to level */
+  .tiltpad { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 8px;
+             color: var(--muted); font-size: 12px; }
+  #tpad { position: relative; width: 96px; height: 96px; border-radius: 50%; border: 1px solid var(--line);
+          background: radial-gradient(circle, #1b2230 0 30%, #121822 31% 100%); touch-action: none; cursor: grab; }
+  #tpad::before, #tpad::after { content: ""; position: absolute; background: var(--line); }
+  #tpad::before { left: 50%; top: 8px; bottom: 8px; width: 1px; }
+  #tpad::after { top: 50%; left: 8px; right: 8px; height: 1px; }
+  #tknob { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; left: 50%; top: 50%;
+           border-radius: 50%; background: var(--accent); z-index: 1; pointer-events: none; }
+  .log { height: 320px; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+         background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
+  .log div { white-space: pre-wrap; word-break: break-word; }
+  .log .t { color: var(--muted); margin-right: 6px; }
+  .log .sim { color: var(--accent); } .log .error { color: var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>mugsim</h1><span class="project" id="project"></span>
+  <span class="pill" id="status">connecting…</span>
+</header>
+<main>
+  <section class="stage">
+    <div class="mug">
+      <div class="screen"><canvas id="screen" width="576" height="288"></canvas></div>
+      <button class="pad" id="pad" aria-label="Touch area">touch<span class="hold" id="hold"></span></button>
+    </div>
+    <div class="hint">Tap or double-tap the touch area (or <kbd>space</kbd>). Holding 1 s exits the app, like the firmware.</div>
+    <div class="tilt" aria-label="Tilt the mug">
+      <button class="b" id="tl" title="Tip the rim left (hold, or the left arrow key)">&#9664; tilt</button>
+      <button class="b" id="tu" title="Tip the rim away (hold, or the up arrow key)">&#9650;</button>
+      <button class="b" id="td" title="Tip the rim toward you (hold, or the down arrow key)">&#9660;</button>
+      <button class="b" id="tr" title="Tip the rim right (hold, or the right arrow key)">tilt &#9654;</button>
+      <span id="tiltv">level</span>
+    </div>
+    <div class="tiltpad"><div id="tpad" title="Drag to tilt by any amount (rim follows the knob); let go to level"><div id="tknob"></div></div>
+      <span>drag to tilt<br>any amount, up to 30&deg;</span></div>
+  </section>
+  <aside>
+    <div class="card">
+      <h2>Device clock (UTC)</h2>
+      <div class="clock" id="clock">--:--:--<small id="date"></small></div>
+      <div class="row" id="speeds"></div>
+      <div class="row">
+        <input id="when" placeholder="2026-12-21T16:00Z" aria-label="Set UTC time">
+        <button class="b" id="set">Set</button>
+        <button class="b" id="now">Now</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>App</h2>
+      <div class="row" style="margin-top:0">
+        <button class="b" id="restart">Restart</button>
+        <button class="b" id="stop">Stop</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Device log</h2>
+      <div class="log" id="log"></div>
+    </div>
+  </aside>
+</main>
+<script>
+const W = 32, H = 16, P = 18;
+const cv = document.getElementById('screen'), ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+let fv = -1, logseq = 0, speed = 1, lastFrame = null;
+
+function post(path, body = {}) {
+  return fetch(path, { method: 'POST', body: JSON.stringify(body) }).catch(() => {});
+}
+
+function draw(hex) {
+  ctx.fillStyle = '#050607';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  for (let i = 0; i < W * H; i++) {
+    const r = parseInt(hex.substr(i * 6, 2), 16), g = parseInt(hex.substr(i * 6 + 2, 2), 16),
+          b = parseInt(hex.substr(i * 6 + 4, 2), 16);
+    const x = (i % W) * P, y = Math.floor(i / W) * P;
+    // unlit LEDs stay faintly visible, like the real matrix
+    ctx.fillStyle = (r | g | b) ? `rgb(${r},${g},${b})` : '#0d0f12';
+    ctx.beginPath();
+    ctx.roundRect(x + 1.5, y + 1.5, P - 3, P - 3, 3);
+    ctx.fill();
+  }
+}
+draw('00'.repeat(W * H * 3));
+
+const SPEEDS = [1, 10, 60, 600, 3600];
+for (const s of SPEEDS) {
+  const b = document.createElement('button');
+  b.className = 'b'; b.textContent = s === 1 ? 'real time' : `×${s}`; b.dataset.s = s;
+  b.title = s === 1 ? 'Real time' : `${s} s of device time per second`;
+  b.onclick = () => post('/speed', { speed: s });
+  $('speeds').appendChild(b);
+}
+
+function fmt(epoch) {
+  const d = new Date(epoch * 1000);
+  return { time: d.toISOString().substr(11, 8),
+           date: d.toISOString().substr(0, 10) + ' · your time ' +
+                 d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) };
+}
+
+async function poll() {
+  try {
+    const r = await fetch(`/state?since=${logseq}&fv=${fv}`);
+    const s = await r.json();
+    $('project').textContent = s.project;
+    const st = s.status.split(':')[0];
+    $('status').textContent = s.status;
+    $('status').className = 'pill ' + st;
+    if (s.frame) { draw(s.frame); lastFrame = s.frame; }
+    fv = s.fv;
+    const c = fmt(s.epoch);
+    $('clock').firstChild.textContent = c.time;
+    $('date').textContent = c.date;
+    speed = s.speed;
+    for (const b of $('speeds').children) b.classList.toggle('on', Number(b.dataset.s) === speed);
+    if (s.logs.length) {
+      const log = $('log'), atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 24;
+      for (const l of s.logs) {
+        const div = document.createElement('div');
+        div.className = l.kind;
+        const t = document.createElement('span'); t.className = 't'; t.textContent = l.t;
+        div.append(t, document.createTextNode(l.text));
+        log.appendChild(div);
+      }
+      while (log.children.length > 1500) log.firstChild.remove();
+      if (atBottom) log.scrollTop = log.scrollHeight;
+    }
+    logseq = s.logseq;
+  } catch (e) {
+    $('status').textContent = 'simulator not running';
+    $('status').className = 'pill crashed';
+  }
+  setTimeout(poll, 100);
+}
+poll();
+
+// touch area
+const pad = $('pad'), hold = $('hold');
+let down = false, downAt = 0, raf = 0;
+function holdAnim() {
+  if (!down) { hold.style.width = '0'; return; }
+  hold.style.width = Math.min(100, (performance.now() - downAt) / 10) + '%';
+  raf = requestAnimationFrame(holdAnim);
+}
+function press() { if (down) return; down = true; downAt = performance.now(); pad.classList.add('down');
+                   post('/touch', { down: true }); holdAnim(); }
+function release() { if (!down) return; down = false; pad.classList.remove('down');
+                     cancelAnimationFrame(raf); hold.style.width = '0'; post('/touch', { down: false }); }
+pad.addEventListener('pointerdown', e => { pad.setPointerCapture(e.pointerId); press(); });
+pad.addEventListener('pointerup', release);
+pad.addEventListener('pointercancel', release);
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' && e.target.tagName !== 'INPUT') { e.preventDefault(); if (!e.repeat) press(); }
+});
+window.addEventListener('keyup', e => { if (e.code === 'Space' && e.target.tagName !== 'INPUT') release(); });
+
+// tilt: hold an arrow key or button; the mug tips TILT_DEG that way until released
+const TILT_DEG = 25, held = new Set();
+const tiltKeys = { ArrowLeft: 'tl', ArrowRight: 'tr', ArrowUp: 'tu', ArrowDown: 'td' };
+function sendTilt() {
+  const pitch = (held.has('tl') ? TILT_DEG : 0) - (held.has('tr') ? TILT_DEG : 0);
+  const roll = (held.has('tu') ? TILT_DEG : 0) - (held.has('td') ? TILT_DEG : 0);
+  for (const id of ['tl', 'tr', 'tu', 'td']) $(id).classList.toggle('on', held.has(id));
+  $('tiltv').textContent = pitch || roll ? `pitch ${pitch > 0 ? '+' : ''}${pitch}\u00b0 roll ${roll > 0 ? '+' : ''}${roll}\u00b0` : 'level';
+  post('/tilt', { pitch, roll });
+}
+function tiltOn(id) { if (!held.has(id)) { held.add(id); sendTilt(); } }
+function tiltOff(id) { if (held.delete(id)) sendTilt(); }
+for (const id of ['tl', 'tr', 'tu', 'td']) {
+  const b = $(id);
+  b.addEventListener('pointerdown', e => { b.setPointerCapture(e.pointerId); tiltOn(id); });
+  b.addEventListener('pointerup', () => tiltOff(id));
+  b.addEventListener('pointercancel', () => tiltOff(id));
+}
+window.addEventListener('keydown', e => {
+  if (tiltKeys[e.code] && e.target.tagName !== 'INPUT') { e.preventDefault(); tiltOn(tiltKeys[e.code]); }
+});
+window.addEventListener('keyup', e => { if (tiltKeys[e.code]) tiltOff(tiltKeys[e.code]); });
+window.addEventListener('blur', () => { if (held.size) { held.clear(); sendTilt(); } });
+
+// tilt pad: the knob's offset from the centre tips the rim that way, proportionally
+const TILT_PAD_DEG = 30;
+let padTilt = null, padSent = 0, padTimer = null;
+function padSend() {
+  padTimer = null; padSent = performance.now();
+  const [nx, ny] = padTilt || [0, 0];
+  const pitch = Math.round(-nx * TILT_PAD_DEG * 10) / 10, roll = Math.round(-ny * TILT_PAD_DEG * 10) / 10;
+  $('tiltv').textContent = pitch || roll ? `pitch ${pitch > 0 ? '+' : ''}${pitch}\u00b0 roll ${roll > 0 ? '+' : ''}${roll}\u00b0` : 'level';
+  post('/tilt', { pitch, roll });
+}
+function padQueue() {             // at most ~30 updates a second, and always the last one
+  if (padTimer) return;
+  padTimer = setTimeout(padSend, Math.max(0, 33 - (performance.now() - padSent)));
+}
+function padMove(e) {
+  const r = $('tpad').getBoundingClientRect(), R = r.width / 2;
+  let nx = (e.clientX - r.left - R) / R, ny = (e.clientY - r.top - R) / R;
+  const d = Math.hypot(nx, ny); if (d > 1) { nx /= d; ny /= d; }
+  padTilt = [nx, ny];
+  $('tknob').style.left = (50 + nx * 50) + '%'; $('tknob').style.top = (50 + ny * 50) + '%';
+  padQueue();
+}
+function padEnd() {
+  if (!padTilt) return;
+  padTilt = null; $('tknob').style.left = $('tknob').style.top = '50%'; padQueue();
+}
+$('tpad').addEventListener('pointerdown', e => { $('tpad').setPointerCapture(e.pointerId); padMove(e); });
+$('tpad').addEventListener('pointermove', e => { if (padTilt) padMove(e); });
+$('tpad').addEventListener('pointerup', padEnd);
+$('tpad').addEventListener('pointercancel', padEnd);
+
+$('set').onclick = () => { const v = $('when').value.trim(); if (v) post('/time', { iso: v }); };
+$('when').addEventListener('keydown', e => { if (e.key === 'Enter') $('set').click(); });
+$('now').onclick = () => post('/time', { now: true });
+$('restart').onclick = () => { $('log').replaceChildren(); post('/restart'); };
+$('stop').onclick = () => post('/stop');
+</script>
+</body>
+</html>

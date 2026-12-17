@@ -1,0 +1,807 @@
+"""Stand-ins for the PixelMug firmware modules, for running MPY apps on a desktop.
+
+Device class: PixelMug S1 (32x16 display, bottom touch area). Covers
+`micropyxel` drawing/palette/run loop/events, `mpy_button`, and the MicroPython
+`time` extras, all driven by a virtual clock that can run faster than real time.
+
+mugreel (demo GIFs) carries a copy of this file and supplies its own Session; the
+hooks for that are Session.monotonic() and Session.add_sounds().
+"""
+import calendar
+import math
+import sys
+import threading
+import time as _rt
+import traceback
+import types
+
+try:
+    from .font import CELL_H, CELL_W, glyph
+except ImportError:
+    from font import CELL_H, CELL_W, glyph
+
+WIDTH, HEIGHT = 32, 16
+PALETTE_SIZE = 255
+DEFAULT_COLORS = (
+    0x000000, 0x2B335F, 0x7E2072, 0x19959C, 0x8B4852, 0x395C98, 0xA9C1FF, 0xEEEEEE,
+    0xD4186C, 0xD38441, 0xE9C35B, 0x70C6A9, 0x7696DE, 0xA3A3A3, 0xFF9798, 0xEDC7B0,
+)
+COLOR_NAMES = ("BLACK", "NAVY", "PURPLE", "GREEN", "BROWN", "DARK_BLUE", "LIGHT_BLUE",
+               "WHITE", "RED", "ORANGE", "YELLOW", "LIME", "CYAN", "GRAY", "PINK", "PEACH")
+BAYER = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
+
+
+class AppStopped(SystemExit):
+    """Raised inside the app thread to end it (restart, long press, quit)."""
+
+
+# --------------------------------------------------------------------------- clock
+
+class VirtualClock:
+    """Wall clock + tick counter that both run at `speed` x real time."""
+
+    def __init__(self, start_epoch=None, speed=1.0):
+        self.lock = threading.Lock()
+        self.speed = float(speed)
+        self.anchor_mono = _rt.monotonic()
+        self.anchor_epoch = _rt.time() if start_epoch is None else float(start_epoch)
+        self.anchor_ticks = 0.0
+
+    def _elapsed(self):
+        return (_rt.monotonic() - self.anchor_mono) * self.speed
+
+    def epoch(self):
+        with self.lock:
+            return self.anchor_epoch + self._elapsed()
+
+    def ticks_ms(self):
+        with self.lock:
+            return self.anchor_ticks + self._elapsed() * 1000.0
+
+    def _reanchor(self):
+        e = self._elapsed()
+        self.anchor_epoch += e
+        self.anchor_ticks += e * 1000.0
+        self.anchor_mono = _rt.monotonic()
+
+    def set_speed(self, speed):
+        with self.lock:
+            self._reanchor()
+            self.speed = max(0.01, float(speed))
+
+    def set_epoch(self, epoch):
+        """Jump the wall clock (like the firmware syncing time); ticks keep running."""
+        with self.lock:
+            self._reanchor()
+            self.anchor_epoch = float(epoch)
+
+
+# --------------------------------------------------------------------------- session
+
+class Session:
+    """Everything one run of an app shares: clock, stop flag, display, touch."""
+
+    def __init__(self, clock, palette_size=PALETTE_SIZE, rgb565=False):
+        self.clock = clock
+        self.palette_size = palette_size
+        self.rgb565 = rgb565
+        self.stop_reason = None
+        self.thread = None
+        self.palette = list(DEFAULT_COLORS) + [0] * (palette_size - len(DEFAULT_COLORS))
+        self.fb = bytearray(WIDTH * HEIGHT)
+        self.frame = bytes(WIDTH * HEIGHT * 3)
+        self.frame_version = 0
+        self.frame_lock = threading.Lock()
+        self.button = Touch(self)
+
+    # The app thread calls this from every blocking/fake call.
+    def check(self):
+        if self.stop_reason is not None and threading.current_thread() is self.thread:
+            raise AppStopped(self.stop_reason)
+
+    def in_app(self):
+        return threading.current_thread() is self.thread
+
+    def monotonic(self):
+        """Seconds, for timing touches."""
+        return _rt.monotonic()
+
+    def sleep_ms(self, ms):
+        clock = self.clock
+        target = clock.ticks_ms() + max(0.0, float(ms))
+        while True:
+            self.check()
+            remaining = target - clock.ticks_ms()
+            if remaining <= 0:
+                return
+            _rt.sleep(min(0.02, max(0.0005, remaining / 1000.0 / clock.speed)))
+
+    def publish(self):
+        pal = self.palette
+        out = bytearray(WIDTH * HEIGHT * 3)
+        for i, c in enumerate(self.fb):
+            rgb = pal[c]
+            out[i * 3] = (rgb >> 16) & 255
+            out[i * 3 + 1] = (rgb >> 8) & 255
+            out[i * 3 + 2] = rgb & 255
+        with self.frame_lock:
+            self.frame = bytes(out)
+            self.frame_version += 1
+
+
+# --------------------------------------------------------------------------- touch
+
+class Touch:
+    """Firmware-like gesture recognition for the bottom touch area.
+
+    >= 50 ms valid touch; second touch starting <= 250 ms after release = double;
+    otherwise "click" is queued 250 ms after release; >= 1000 ms = long press,
+    which the firmware uses to exit the app.
+    """
+
+    def __init__(self, session):
+        self.session = session
+        self.lock = threading.Lock()
+        self.queue = []
+        self.seq = 0
+        self.dropped = 0
+        self.last = None
+        self.last_tick = 0
+        self.pressed = False
+        self.down_at = 0.0
+        self.pending_release = None   # release time of a click awaiting a possible double
+        self.second_touch = False
+        self.long_fired = False
+        self.on_long_press = None
+
+    def _push(self, kind):
+        self.seq += 1
+        if len(self.queue) >= 16:
+            self.queue.pop(0)
+            self.dropped += 1
+        tick = int(self.session.clock.ticks_ms())
+        self.queue.append((kind, tick, self.seq))
+        self.last, self.last_tick = kind, tick
+
+    def press(self):
+        now = self.session.monotonic()
+        with self.lock:
+            if self.pressed:
+                return
+            self.pressed = True
+            self.down_at = now
+            self.long_fired = False
+            self.second_touch = (self.pending_release is not None
+                                 and now - self.pending_release <= 0.25)
+
+    def release(self):
+        now = self.session.monotonic()
+        with self.lock:
+            if not self.pressed:
+                return
+            self.pressed = False
+            held = now - self.down_at
+            if self.long_fired or held >= 1.0 or held < 0.05:
+                if self.second_touch and self.pending_release is not None:
+                    self._push("click")
+                    self.pending_release = None
+                return
+            if self.second_touch and self.pending_release is not None:
+                self.pending_release = None
+                self._push("double")
+            else:
+                self.pending_release = now
+
+    def tick(self):
+        """Called ~every 20 ms by the server to time out clicks and long presses."""
+        now = self.session.monotonic()
+        fire_long = False
+        with self.lock:
+            if (self.pending_release is not None and not self.pressed
+                    and now - self.pending_release > 0.25):
+                self.pending_release = None
+                self._push("click")
+            if self.pressed and not self.long_fired and now - self.down_at >= 1.0:
+                self.long_fired = True
+                fire_long = True
+        if fire_long and self.on_long_press:
+            self.on_long_press()
+
+    # mpy_button API
+    def module(self):
+        m = types.ModuleType("mpy_button")
+        s = self
+
+        def get():
+            s.session.check()
+            with s.lock:
+                return s.queue.pop(0)[0] if s.queue else None
+
+        def get_event():
+            s.session.check()
+            with s.lock:
+                return s.queue.pop(0) if s.queue else None
+
+        def clear():
+            with s.lock:
+                s.queue.clear()
+
+        def available():
+            with s.lock:
+                return len(s.queue)
+
+        def is_pressed():
+            return s.pressed
+
+        def stats():
+            with s.lock:
+                return {"queued": len(s.queue), "seq": s.seq, "dropped": s.dropped,
+                        "last": s.last, "last_tick": s.last_tick, "pressed": s.pressed}
+
+        for f in (get, get_event, clear, available, is_pressed, stats):
+            setattr(m, f.__name__, f)
+        return m
+
+
+# --------------------------------------------------------------------------- micropyxel
+
+def make_micropyxel(session):
+    m = types.ModuleType("micropyxel")
+    st = {"clip": (0, 0, WIDTH, HEIGHT), "cam": (0, 0), "dither": 1.0,
+          "pal": list(range(session.palette_size)), "inited": False, "quit": None,
+          "handlers": {}, "queue": [], "events": [], "state": {}}
+    fb = session.fb
+    rgbs = session.palette
+
+    m.width, m.height = WIDTH, HEIGHT
+    m.NUM_COLORS = 16
+    m.NUM_IMAGES = m.NUM_TILEMAPS = 1
+    m.IMAGE_SIZE = m.TILEMAP_SIZE = 256
+    m.TILE_SIZE = 8
+    m.DEFAULT_FONT_WIDTH, m.DEFAULT_FONT_HEIGHT = CELL_W, CELL_H
+    m.NUM_CHANNELS = m.NUM_TONES = 4
+    m.NUM_SOUNDS, m.NUM_MUSICS = 64, 8
+    m.VERSION = "mugsim"
+    m.frame_count = 0
+    for i, name in enumerate(COLOR_NAMES):
+        setattr(m, "COLOR_" + name, i)
+
+    def _idx(col):
+        col = int(col)
+        if not 0 <= col < session.palette_size:
+            raise ValueError("color index out of range: %d" % col)
+        return col
+
+    def _put(x, y, col):
+        x = int(math.floor(x)) - st["cam"][0]
+        y = int(math.floor(y)) - st["cam"][1]
+        cx, cy, cw, ch = st["clip"]
+        if not (cx <= x < cx + cw and cy <= y < cy + ch and 0 <= x < WIDTH and 0 <= y < HEIGHT):
+            return
+        d = st["dither"]
+        if d < 1.0 and BAYER[y & 3][x & 3] >= d * 16:
+            return
+        fb[y * WIDTH + x] = st["pal"][col]
+
+    # lifecycle
+    def init(*, start_audio=False):
+        new = not st["inited"]
+        st["inited"] = True
+        return new
+
+    def destroy():
+        was = st["inited"]
+        st["inited"] = False
+        return was
+
+    # drawing
+    def cls(col):
+        c = st["pal"][_idx(col)]
+        fb[:] = bytes([c]) * len(fb)
+
+    def pget(x, y):
+        x, y = int(x), int(y)
+        return fb[y * WIDTH + x] if 0 <= x < WIDTH and 0 <= y < HEIGHT else 0
+
+    def pset(x, y, col):
+        _put(x, y, _idx(col))
+
+    def line(x1, y1, x2, y2, col):
+        col = _idx(col)
+        x1, y1, x2, y2 = (int(round(v)) for v in (x1, y1, x2, y2))
+        dx, dy = abs(x2 - x1), -abs(y2 - y1)
+        sx, sy = (1 if x1 < x2 else -1), (1 if y1 < y2 else -1)
+        err = dx + dy
+        while True:
+            _put(x1, y1, col)
+            if x1 == x2 and y1 == y2:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x1 += sx
+            if e2 <= dx:
+                err += dx
+                y1 += sy
+
+    def rect(x, y, w, h, col):
+        col = _idx(col)
+        for yy in range(int(y), int(y) + int(h)):
+            for xx in range(int(x), int(x) + int(w)):
+                _put(xx, yy, col)
+
+    def rectb(x, y, w, h, col):
+        x, y, w, h = int(x), int(y), int(w), int(h)
+        if w <= 0 or h <= 0:
+            return
+        line(x, y, x + w - 1, y, col)
+        line(x, y + h - 1, x + w - 1, y + h - 1, col)
+        line(x, y, x, y + h - 1, col)
+        line(x + w - 1, y, x + w - 1, y + h - 1, col)
+
+    def _ellipse(cx, cy, rx, ry, col, filled):
+        col = _idx(col)
+        if rx < 0 or ry < 0:
+            return
+        for yy in range(int(math.floor(cy - ry)), int(math.ceil(cy + ry)) + 1):
+            for xx in range(int(math.floor(cx - rx)), int(math.ceil(cx + rx)) + 1):
+                nx = (xx - cx) / (rx + 0.5)
+                ny = (yy - cy) / (ry + 0.5)
+                d = nx * nx + ny * ny
+                if d <= 1.0 and (filled or d >= (1.0 - 2.0 / (max(rx, ry) + 1.0))):
+                    _put(xx, yy, col)
+
+    def circ(x, y, r, col):
+        _ellipse(x, y, r, r, col, True)
+
+    def circb(x, y, r, col):
+        _ellipse(x, y, r, r, col, False)
+
+    def elli(x, y, w, h, col):
+        _ellipse(x + (w - 1) / 2, y + (h - 1) / 2, (w - 1) / 2, (h - 1) / 2, col, True)
+
+    def ellib(x, y, w, h, col):
+        _ellipse(x + (w - 1) / 2, y + (h - 1) / 2, (w - 1) / 2, (h - 1) / 2, col, False)
+
+    def tri(x1, y1, x2, y2, x3, y3, col):
+        col = _idx(col)
+        xs, ys = (x1, x2, x3), (y1, y2, y3)
+
+        def edge(ax, ay, bx, by, px, py):
+            return (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+
+        area = edge(x1, y1, x2, y2, x3, y3)
+        for yy in range(int(min(ys)), int(max(ys)) + 1):
+            for xx in range(int(min(xs)), int(max(xs)) + 1):
+                w0 = edge(x2, y2, x3, y3, xx, yy)
+                w1 = edge(x3, y3, x1, y1, xx, yy)
+                w2 = edge(x1, y1, x2, y2, xx, yy)
+                if area >= 0 and w0 >= 0 and w1 >= 0 and w2 >= 0:
+                    _put(xx, yy, col)
+                elif area < 0 and w0 <= 0 and w1 <= 0 and w2 <= 0:
+                    _put(xx, yy, col)
+
+    def trib(x1, y1, x2, y2, x3, y3, col):
+        line(x1, y1, x2, y2, col)
+        line(x2, y2, x3, y3, col)
+        line(x3, y3, x1, y1, col)
+
+    def fill(x, y, col):
+        col = _idx(col)
+        x, y = int(x), int(y)
+        if not (0 <= x < WIDTH and 0 <= y < HEIGHT):
+            return
+        target = fb[y * WIDTH + x]
+        new = st["pal"][col]
+        if target == new:
+            return
+        stack = [(x, y)]
+        while stack:
+            px, py = stack.pop()
+            if 0 <= px < WIDTH and 0 <= py < HEIGHT and fb[py * WIDTH + px] == target:
+                fb[py * WIDTH + px] = new
+                stack.extend(((px + 1, py), (px - 1, py), (px, py + 1), (px, py - 1)))
+
+    def text(x, y, s, col, font=None):
+        if font is not None:
+            raise NotImplementedError("mugsim: custom BDF fonts are not simulated")
+        col = _idx(col)
+        cx, cy = int(x), int(y)
+        for ch in str(s):
+            if ch == "\n":
+                cx, cy = int(x), cy + CELL_H
+                continue
+            for r, row in enumerate(glyph(ch)):
+                for c, bit in enumerate(row):
+                    if bit == "1":
+                        _put(cx + c, cy + r, col)
+            cx += CELL_W
+
+    # state
+    def clip(x=None, y=None, w=None, h=None):
+        st["clip"] = (0, 0, WIDTH, HEIGHT) if x is None else (int(x), int(y), int(w), int(h))
+
+    def camera(x=None, y=None):
+        st["cam"] = (0, 0) if x is None else (int(x), int(y))
+
+    def dither(alpha):
+        st["dither"] = float(alpha)
+
+    def pal(col1=None, col2=None):
+        if col1 is None:
+            st["pal"] = list(range(session.palette_size))
+        else:
+            st["pal"][_idx(col1)] = _idx(col2)
+
+    def _store(rgb):
+        rgb = int(rgb) & 0xFFFFFF
+        if session.rgb565:
+            # Keep 5/6/5 bits, expanded back to 8 bits the usual way (bit replication).
+            r, g, b = (rgb >> 19) & 31, (rgb >> 10) & 63, (rgb >> 3) & 31
+            rgb = (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2))
+        return rgb
+
+    def color_rgb(index):
+        c = rgbs[_idx(index)]
+        return ((c >> 16) & 255, (c >> 8) & 255, c & 255)
+
+    def set_color(index, rgb):
+        rgbs[_idx(index)] = _store(rgb)
+
+    def set_palette(colors, start_color=0):
+        start_color = int(start_color)
+        if start_color < 0 or start_color + len(colors) > session.palette_size:
+            raise ValueError("palette range out of bounds")
+        for i, c in enumerate(colors):
+            rgbs[start_color + i] = _store(c)
+
+    # rendering & loop
+    def render_graphics():
+        session.check()
+        session.publish()
+
+    def quit():
+        st["quit"] = "stop"
+
+    def _dispatch():
+        evs = st["queue"][:64]
+        del st["queue"][:64]
+        st["events"] = evs
+        for ev in evs:
+            for h in list(st["handlers"].get(ev.type, ())):
+                try:
+                    h(ev, st["state"])
+                except TypeError:
+                    h(ev)
+        return evs
+
+    def run(update, draw, fps=30, on_exit=None, quit_event_type="quit"):
+        if fps <= 0:
+            raise ValueError("fps must be > 0")
+        m.frame_count = 0
+        st["quit"] = None
+        reason, exc = "stop", None
+        frame_ms = 1000.0 / fps
+        try:
+            next_at = session.clock.ticks_ms()
+            while True:
+                session.check()
+                for ev in _dispatch():
+                    if quit_event_type is not None and ev.type == quit_event_type:
+                        st["quit"] = "quit"
+                update(m)
+                draw(m)
+                render_graphics()
+                m.frame_count += 1
+                if st["quit"]:
+                    reason = st["quit"]
+                    break
+                next_at += frame_ms
+                session.sleep_ms(max(0.0, next_at - session.clock.ticks_ms()))
+        except KeyboardInterrupt as e:
+            reason, exc = "keyboardinterrupt", e
+        except AppStopped:
+            raise
+        except Exception as e:
+            reason, exc = "exception", e
+            if on_exit:
+                on_exit(m, reason, exc)
+            raise
+        if on_exit:
+            on_exit(m, reason, exc)
+
+    class Event:
+        __slots__ = ("type", "data", "ts_ms")
+
+        def __init__(self, t, d, ts):
+            self.type, self.data, self.ts_ms = t, d, ts
+
+    def on(ev_type, handler):
+        st["handlers"].setdefault(ev_type, []).append(handler)
+
+    def off(ev_type, handler):
+        hs = st["handlers"].get(ev_type, [])
+        if handler in hs:
+            hs.remove(handler)
+
+    def emit(ev_type, data=None, ts_ms=None):
+        if len(st["queue"]) >= 128:
+            st["queue"].pop(0)
+        ts = int(session.clock.ticks_ms()) if ts_ms is None else ts_ms
+        st["queue"].append(Event(ev_type, data, ts))
+
+    def events():
+        return st["events"]
+
+    def state():
+        return st["state"]
+
+    for f in (init, destroy, cls, pget, pset, line, rect, rectb, circ, circb, elli, ellib,
+              tri, trib, fill, text, clip, camera, dither, pal, color_rgb, set_color,
+              set_palette, render_graphics, quit, run, on, off, emit, events, state):
+        setattr(m, f.__name__, f)
+
+    if hasattr(session, "add_sounds"):
+        session.add_sounds(m)
+
+    def __getattr__(name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+        def unsupported(*a, **k):
+            raise NotImplementedError("mugsim: micropyxel.%s is not simulated yet" % name)
+        return unsupported
+
+    m.__getattr__ = __getattr__
+    return m
+
+
+# --------------------------------------------------------------------------- time
+
+def make_time(session):
+    """A `time` module: real behaviour for other threads, virtual + MicroPython API for the app."""
+    m = types.ModuleType("time")
+    for k in dir(_rt):
+        if not k.startswith("__"):
+            setattr(m, k, getattr(_rt, k))
+    clock = session.clock
+
+    def _tuple(secs):
+        t = _rt.gmtime(secs)
+        return (t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, t.tm_wday, t.tm_yday)
+
+    def gmtime(secs=None):
+        if not session.in_app():
+            return _rt.gmtime(secs)
+        return _tuple(clock.epoch() if secs is None else secs)
+
+    def localtime(secs=None):
+        # The device has no time zone: localtime == gmtime.
+        if not session.in_app():
+            return _rt.localtime(secs)
+        return _tuple(clock.epoch() if secs is None else secs)
+
+    def mktime(t):
+        if not session.in_app():
+            return _rt.mktime(t)
+        return calendar.timegm(tuple(t[:6]) + (0, 0, 0))
+
+    def time_():
+        if not session.in_app():
+            return _rt.time()
+        session.check()
+        return int(clock.epoch())
+
+    def time_ns():
+        if not session.in_app():
+            return _rt.time_ns()
+        return int(clock.epoch() * 1e9)
+
+    def sleep(s):
+        if not session.in_app():
+            return _rt.sleep(s)
+        session.sleep_ms(float(s) * 1000.0)
+
+    def sleep_ms(ms):
+        session.sleep_ms(ms)
+
+    def sleep_us(us):
+        session.sleep_ms(us / 1000.0)
+
+    TICKS_PERIOD = 1 << 30
+
+    def ticks_ms():
+        session.check()
+        return int(clock.ticks_ms()) % TICKS_PERIOD
+
+    def ticks_us():
+        session.check()
+        return int(clock.ticks_ms() * 1000) % TICKS_PERIOD
+
+    def ticks_diff(a, b):
+        return ((a - b + TICKS_PERIOD // 2) % TICKS_PERIOD) - TICKS_PERIOD // 2
+
+    def ticks_add(t, d):
+        return (t + d) % TICKS_PERIOD
+
+    m.gmtime, m.localtime, m.mktime, m.time, m.time_ns = gmtime, localtime, mktime, time_, time_ns
+    m.sleep, m.sleep_ms, m.sleep_us = sleep, sleep_ms, sleep_us
+    m.ticks_ms, m.ticks_us, m.ticks_cpu = ticks_ms, ticks_us, ticks_us
+    m.ticks_diff, m.ticks_add = ticks_diff, ticks_add
+    return m
+
+
+def make_requests(session):
+    """The firmware's `requests` (micropython-lib) on top of urllib: real network calls."""
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    m = types.ModuleType("requests")
+
+    class Response:
+        def __init__(self, status, reason, headers, body):
+            self.status_code = status
+            self.reason = reason.encode() if isinstance(reason, str) else reason
+            self.headers = headers
+            self.encoding = "utf-8"
+            self._body = body
+            self.raw = None
+
+        @property
+        def content(self):
+            return self._body
+
+        @property
+        def text(self):
+            return self._body.decode(self.encoding)
+
+        def json(self):
+            return _json.loads(self._body)
+
+        def close(self):
+            self._body = b""
+
+    def request(method, url, data=None, json=None, headers=None, stream=None, auth=None,
+                timeout=None, parse_headers=True, ssl_context=None):
+        session.check()
+        assert not (data is not None and json is not None)
+        headers = dict(headers or {})
+        if json is not None:
+            data = _json.dumps(json).encode()
+            headers.setdefault("Content-Type", "application/json")
+        elif isinstance(data, str):
+            data = data.encode()
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return Response(r.status, r.reason, dict(r.headers.items()), r.read())
+        except urllib.error.HTTPError as e:  # like the device: 4xx/5xx still return a Response
+            return Response(e.code, e.reason, dict(e.headers.items()), e.read())
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise OSError(str(getattr(e, "reason", e)))
+
+    m.request = request
+    for verb in ("head", "get", "post", "put", "patch", "delete"):
+        setattr(m, verb, (lambda v: lambda url, **kw: request(v.upper(), url, **kw))(verb))
+    return m
+
+
+def make_esp32(nvs_store):
+    """Just the esp32 module's NVS key-value storage, kept in `nvs_store` (a dict
+    owned by the simulator), so it survives app restarts like the real NVS
+    survives redeploys. Other esp32 calls raise AttributeError."""
+    m = types.ModuleType("esp32")
+
+    class NVS:
+        def __init__(self, namespace):
+            if not isinstance(namespace, str) or not 0 < len(namespace) <= 15:
+                raise ValueError("NVS namespace must be 1-15 characters")
+            self.ns = nvs_store.setdefault(namespace, {})
+            self.pending = {}
+
+        def _get(self, key):
+            if key in self.pending:
+                value = self.pending[key]
+            elif key in self.ns:
+                value = self.ns[key]
+            else:
+                raise OSError(-4354, "ESP_ERR_NVS_NOT_FOUND")
+            return value
+
+        def set_i32(self, key, value):
+            self.pending[key] = int(value)
+
+        def get_i32(self, key):
+            return int(self._get(key))
+
+        def set_blob(self, key, value):
+            self.pending[key] = bytes(value)
+
+        def get_blob(self, key, buffer):
+            value = self._get(key)
+            if len(value) > len(buffer):
+                raise OSError(-4364, "ESP_ERR_NVS_INVALID_LENGTH")
+            buffer[:len(value)] = value
+            return len(value)
+
+        def erase_key(self, key):
+            self._get(key)
+            self.pending[key] = None
+
+        def commit(self):
+            for k, v in self.pending.items():
+                if v is None:
+                    self.ns.pop(k, None)
+                else:
+                    self.ns[k] = v
+            self.pending.clear()
+
+    m.NVS = NVS
+
+    def __getattr__(name):
+        raise AttributeError("mugsim: esp32.%s is not simulated (only NVS)" % name)
+
+    m.__getattr__ = __getattr__
+    return m
+
+
+def make_g_sensor(session, tilt):
+    """The motion sensor, held at the angles in `tilt` ([pitch, roll] in degrees,
+    set from the simulator page). pitch + = rim tipped to the left, roll + = rim
+    tipped away from you, as measured on the mug. Readings are steady: no noise,
+    no gyro, no events."""
+    m = types.ModuleType("g_sensor")
+    m.STATUS_OK = 0
+    for i, name in enumerate(("NO_MOTION", "ANY_MOTION", "FLAT", "ORIENTATION", "STEP_DETECTOR",
+                              "STEP_COUNTER", "SIG_MOTION", "TILT", "TAP")):
+        setattr(m, "EVENT_" + name, 1 << i)
+
+    def accel():
+        p, r = math.radians(tilt[0]), math.radians(tilt[1])
+        # Upright at rest is (0, 0, 1) g; tipping left gives -x, tipping toward you -y.
+        return -math.sin(p), math.sin(r), math.cos(p) * math.cos(r)
+
+    def get_accel():
+        session.check()
+        return accel()
+
+    def get_euler():
+        session.check()
+        return 0.0, float(tilt[0]), float(tilt[1])          # yaw, pitch, roll
+
+    def get_attitude():
+        session.check()
+        return get_euler() + (0.0, 0.0, 0.0) + accel()     # + gyro, accel
+
+    m.init = lambda *a, **k: True
+    m.deinit = m.on = m.off = lambda *a, **k: None
+    m.is_ready = lambda: m.STATUS_OK
+    m.poll_events = lambda: 0
+    m.get_accel, m.get_euler, m.get_attitude = get_accel, get_euler, get_attitude
+    m.get_gyro = lambda: (0.0, 0.0, 0.0)
+    m.get_quaternion = lambda: (1.0, 0.0, 0.0, 0.0)
+    return m
+
+
+def make_micropython():
+    m = types.ModuleType("micropython")
+    m.const = lambda x: x
+    m.native = m.viper = m.bytecode = lambda f: f
+    m.mem_info = lambda *a: print("mugsim: mem_info not available")
+    m.opt_level = lambda *a: 0
+    m.alloc_emergency_exception_buf = lambda n: None
+    m.schedule = lambda f, arg: f(arg)
+    return m
+
+
+def install_global_shims():
+    """MicroPython-only helpers on CPython modules the app imports itself."""
+    import gc
+    if not hasattr(gc, "mem_free"):
+        gc.mem_free = lambda: 8 * 1024 * 1024
+        gc.mem_alloc = lambda: 0
+        gc.threshold = lambda *a: -1
+    if not hasattr(sys, "print_exception"):
+        sys.print_exception = lambda e, f=None: traceback.print_exception(
+            type(e), e, e.__traceback__, file=f or sys.stdout)
