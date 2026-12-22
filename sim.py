@@ -114,6 +114,16 @@ class Runner:
         with self.lock:
             self._stop_locked(reason)
 
+    def factory_reset(self):
+        """Like removing the mug from your Bubble account: everything apps saved in
+        NVS is erased (on the mug, Wi-Fi and other settings too). The app then
+        starts as on a new mug, if the mug is on."""
+        self.stop("factory reset")
+        self.nvs.clear()            # the same dict esp32.NVS uses: cleared in place
+        self.log.add("Factory reset: NVS erased", "sim")
+        if self.powered:
+            self.start()
+
     def power(self, on):
         """Off: the app stops and the screen goes dark; NVS is kept, as on the mug.
         On: the app starts, as the mug does with auto-start on."""
@@ -286,6 +296,9 @@ def make_handler(runner, ui_path):
                 self._json({"ok": True})
             elif self.path == "/shake":
                 runner.tilt[2] = real_time.monotonic() + max(0.1, min(5.0, float(body.get("seconds", 1.0))))
+                self._json({"ok": True})
+            elif self.path == "/factory-reset":
+                runner.factory_reset()
                 self._json({"ok": True})
             elif self.path == "/power":
                 runner.power(bool(body.get("on")))

@@ -72,6 +72,17 @@
   .pair { display: flex; gap: 12px; }
   .pair > .card { flex: 1 1 auto; }
   .pill.off { color: var(--muted); }
+  button.b.danger { color: var(--err); }
+  button.b.danger:hover { border-color: var(--err); }
+  /* The confirmation before a factory reset: an in-page <dialog>, not confirm(), which
+     some embedded browsers skip and which freezes the page while it's up. */
+  dialog.ask { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px;
+               padding: 18px 20px; max-width: 380px; box-shadow: 0 12px 40px #0009; }
+  dialog.ask::backdrop { background: #0008; }
+  dialog.ask h3 { margin: 0 0 8px; font-size: 16px; }
+  dialog.ask p { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.45; }
+  dialog.ask .row { justify-content: flex-end; margin: 0; }
+  dialog.ask button.go { background: var(--err); border-color: var(--err); color: #1a0d0d; font-weight: 600; }
   /* tilt pad: drag the knob for any tilt up to TILT_PAD_DEG; let go to level */
   .tiltpad { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 8px;
              color: var(--muted); font-size: 12px; }
@@ -138,6 +149,7 @@
         <div class="row" style="margin-top:0">
           <button class="b" id="poweroff" title="Switch the mug off: the app stops and the screen goes dark (what the app saved in NVS stays)">Power off</button>
           <button class="b" id="poweron" title="Switch it on: the app starts again, as it does on the mug with auto-start on">Power on</button>
+          <button class="b danger" id="reset" title="Erase what apps saved in NVS and start the app as on a new mug (asks first)">Factory reset</button>
         </div>
       </div>
     </div>
@@ -147,6 +159,16 @@
     </div>
   </aside>
 </main>
+<dialog class="ask" id="resetask" aria-labelledby="resettitle">
+  <h3 id="resettitle">Factory reset the mug?</h3>
+  <p>Everything apps saved in NVS is erased: settings, scores, the launcher's last app, a
+     drawing. It's what removing the mug from your Bubble account does. The app then starts as
+     on a new mug. This can't be undone.</p>
+  <form method="dialog" class="row">
+    <button class="b" value="cancel" autofocus>Cancel</button>
+    <button class="b go" value="reset">Reset</button>
+  </form>
+</dialog>
 <script>
 const W = 32, H = 16, P = 18;
 const cv = document.getElementById('screen'), ctx = cv.getContext('2d');
@@ -314,6 +336,10 @@ $('when').addEventListener('keydown', e => { if (e.key === 'Enter') $('set').cli
 $('now').onclick = () => post('/time', { now: true });
 $('restart').onclick = () => { $('log').replaceChildren(); post('/restart'); };
 $('stop').onclick = () => post('/stop');
+$('reset').onclick = () => { $('resetask').returnValue = ''; $('resetask').showModal(); };   // Esc must not repeat the last answer
+$('resetask').addEventListener('close', () => {
+  if ($('resetask').returnValue === 'reset') post('/factory-reset');
+});
 $('poweroff').onclick = () => post('/power', { on: false });
 $('poweron').onclick = () => post('/power', { on: true });
 </script>

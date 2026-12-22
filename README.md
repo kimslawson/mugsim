@@ -42,6 +42,8 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
   (see `mpy_message` below).
 - **Mug**: **Power off** stops the app and darkens the screen (what it saved in NVS stays, as
   on the mug); **Power on** starts it again, as the mug does with auto-start on.
+  **Factory reset** (it asks first) erases what apps saved in NVS and starts the app as on a new
+  mug, as removing the mug from your Bubble account does.
 - **Log**: everything the app prints, plus tracebacks, stamped with device UTC time.
 - **Redeploy on save**: changing anything under `mpy/` restarts the app, like
   Studio's Restart agent with auto-run on. **Restart** and **Stop** do it by hand.
