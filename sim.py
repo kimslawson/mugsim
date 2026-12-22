@@ -85,7 +85,7 @@ class AppStdout:
 class Runner:
     def __init__(self, project, clock, palette_size=fakes.PALETTE_SIZE, rgb565=False):
         self.palette_size, self.rgb565 = palette_size, rgb565
-        self.tilt = [0.0, 0.0]  # [pitch, roll] degrees, from the arrow keys / tilt buttons
+        self.tilt = [0.0, 0.0, 0.0]  # [pitch, roll] degrees (tilt controls), shake until (monotonic)
         self.nvs = {}  # simulated NVS: survives app restarts, like the real one survives redeploys
         self.mpy = os.path.join(os.path.abspath(project), "mpy")
         if not os.path.isfile(os.path.join(self.mpy, "__main__.py")):
@@ -257,6 +257,8 @@ def make_handler(runner, ui_path):
                 if s is not None:
                     (s.button.press if body.get("down") else s.button.release)()
                 self._json({"ok": True})
+            elif self.path == "/shake":
+                runner.tilt[2] = real_time.monotonic() + max(0.1, min(5.0, float(body.get("seconds", 1.0))))
             elif self.path == "/tilt":
                 runner.tilt[0] = max(-90.0, min(90.0, float(body.get("pitch", 0))))
                 runner.tilt[1] = max(-90.0, min(90.0, float(body.get("roll", 0))))

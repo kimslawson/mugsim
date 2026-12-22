@@ -36,7 +36,8 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
   **Now** returns it to the real time.
 - **Tilt**: drag the round pad under the mug to tip it any amount up to 30°, or hold the
   arrow keys (or the tilt buttons) to tip it 25°: ← / → rim to the left / right (pitch),
-  ↑ / ↓ rim away from / toward you (roll). Let go and it stands level. Apps read it through the fake `g_sensor`.
+  ↑ / ↓ rim away from / toward you (roll). Let go and it stands level. **Shake** (or the S key)
+  shakes it for a second. Apps read it through the fake `g_sensor`.
 - **Log**: everything the app prints, plus tracebacks, stamped with device UTC time.
 - **Redeploy on save**: changing anything under `mpy/` restarts the app, like
   Studio's Restart agent with auto-run on. **Restart** and **Stop** do it by hand.

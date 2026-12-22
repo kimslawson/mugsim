@@ -748,9 +748,10 @@ def make_esp32(nvs_store):
 
 def make_g_sensor(session, tilt):
     """The motion sensor, held at the angles in `tilt` ([pitch, roll] in degrees,
-    set from the simulator page). pitch + = rim tipped to the left, roll + = rim
-    tipped away from you, as measured on the mug. Readings are steady: no noise,
-    no gyro, no events."""
+    set from the simulator page, and optionally a third item: shake until this
+    time.monotonic()). pitch + = rim tipped to the left, roll + = rim tipped away
+    from you, as measured on the mug. Readings are steady: no noise, no gyro, no
+    events."""
     m = types.ModuleType("g_sensor")
     m.STATUS_OK = 0
     for i, name in enumerate(("NO_MOTION", "ANY_MOTION", "FLAT", "ORIENTATION", "STEP_DETECTOR",
@@ -760,7 +761,15 @@ def make_g_sensor(session, tilt):
     def accel():
         p, r = math.radians(tilt[0]), math.radians(tilt[1])
         # Upright at rest is (0, 0, 1) g; tipping left gives -x, tipping toward you -y.
-        return -math.sin(p), math.sin(r), math.cos(p) * math.cos(r)
+        x, y, z = -math.sin(p), math.sin(r), math.cos(p) * math.cos(r)
+        if len(tilt) > 2 and _rt.monotonic() < tilt[2]:
+            # A shake, about six strokes a second: the force swings from over 2 g
+            # (and to one side) to almost none.
+            n = int(_rt.monotonic() * 12)
+            side = 1 if n % 4 == 0 else -1
+            jolt = (1.2 * side, 0.3 * side, 1.1) if n % 2 == 0 else (0.0, 0.0, -1.0)
+            x, y, z = x + jolt[0], y + jolt[1], z + jolt[2]
+        return x, y, z
 
     def get_accel():
         session.check()

@@ -103,6 +103,7 @@
       <button class="b" id="td" title="Tip the rim toward you (hold, or the down arrow key)">&#9660;</button>
       <button class="b" id="tr" title="Tip the rim right (hold, or the right arrow key)">tilt &#9654;</button>
       <span id="tiltv">level</span>
+      <button class="b" id="shake" title="Shake the mug for a second (or the S key)">shake</button>
     </div>
     <div class="tiltpad"><div id="tpad" title="Drag to tilt by any amount (rim follows the knob); let go to level"><div id="tknob"></div></div>
       <span>drag to tilt<br>any amount, up to 30&deg;</span></div>
@@ -252,6 +253,11 @@ window.addEventListener('keydown', e => {
 });
 window.addEventListener('keyup', e => { if (tiltKeys[e.code]) tiltOff(tiltKeys[e.code]); });
 window.addEventListener('blur', () => { if (held.size) { held.clear(); sendTilt(); } });
+
+$('shake').onclick = () => post('/shake', { seconds: 1 });
+window.addEventListener('keydown', e => {
+  if (e.code === 'KeyS' && !e.repeat && e.target.tagName !== 'INPUT') post('/shake', { seconds: 1 });
+});
 
 // tilt pad: the knob's offset from the centre tips the rim that way, proportionally
 const TILT_PAD_DEG = 30;
