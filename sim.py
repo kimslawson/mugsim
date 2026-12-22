@@ -94,6 +94,7 @@ class Runner:
         self.log = Log(clock)
         self.session = None
         self.status = "stopped"
+        self.powered = True     # the Mug card's Power off / Power on
         self.lock = threading.Lock()
         fakes.install_global_shims()
         sys.stdout = AppStdout(self)
@@ -112,6 +113,24 @@ class Runner:
     def stop(self, reason="stopped"):
         with self.lock:
             self._stop_locked(reason)
+
+    def power(self, on):
+        """Off: the app stops and the screen goes dark; NVS is kept, as on the mug.
+        On: the app starts, as the mug does with auto-start on."""
+        if on == self.powered:
+            return
+        self.powered = on
+        if on:
+            self.log.add("Mug powered on", "sim")
+            self.start()
+            return
+        self.stop("power off")
+        self.log.add("Mug powered off", "sim")
+        s = self.session
+        if s is not None:
+            s.fb[:] = bytes(len(s.fb))
+            s.publish()
+        self.status = "off"
 
     def _stop_locked(self, reason):
         s = self.session
@@ -189,6 +208,9 @@ def watch(runner, interval=1.0):
         now = snapshot()
         if now != last:
             last = now
+            if not runner.powered:
+                runner.log.add("mpy/ changed - it runs when the mug is powered on", "sim")
+                continue
             runner.log.add("mpy/ changed - redeploying", "sim")
             runner.start()
 
@@ -237,7 +259,7 @@ def make_handler(runner, ui_path):
                 out = {"status": runner.status, "speed": runner.clock.speed,
                        "epoch": runner.clock.epoch(), "logs": lines, "logseq": seq,
                        "project": os.path.basename(os.path.dirname(runner.mpy)),
-                       "pressed": bool(s and s.button.pressed), "fv": -1}
+                       "pressed": bool(s and s.button.pressed), "fv": -1, "powered": runner.powered}
                 if s is not None:
                     with s.frame_lock:
                         out["fv"] = s.frame_version
@@ -261,8 +283,13 @@ def make_handler(runner, ui_path):
             elif self.path == "/message":
                 if runner.session is not None:
                     runner.session.inbox.append(str(body.get("text", "")))
+                self._json({"ok": True})
             elif self.path == "/shake":
                 runner.tilt[2] = real_time.monotonic() + max(0.1, min(5.0, float(body.get("seconds", 1.0))))
+                self._json({"ok": True})
+            elif self.path == "/power":
+                runner.power(bool(body.get("on")))
+                self._json({"ok": True})
             elif self.path == "/tilt":
                 runner.tilt[0] = max(-90.0, min(90.0, float(body.get("pitch", 0))))
                 runner.tilt[1] = max(-90.0, min(90.0, float(body.get("roll", 0))))
@@ -283,7 +310,7 @@ def make_handler(runner, ui_path):
                     runner.clock.epoch(), dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), "sim")
                 self._json({"ok": True})
             elif self.path == "/restart":
-                runner.start()
+                runner.power(True) if not runner.powered else runner.start()
                 self._json({"ok": True})
             elif self.path == "/stop":
                 runner.stop("stopped from simulator")

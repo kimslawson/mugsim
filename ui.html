@@ -68,7 +68,10 @@
   .tilt button.b.on { background: var(--accent); color: #08111c; font-weight: inherit; }
   #tiltv { display: inline-block; width: 21ch; text-align: left; white-space: nowrap;
            font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
-  .msg { display: flex; gap: 8px; margin: 10px auto 0; max-width: 520px; }
+  .msg { display: flex; gap: 8px; margin: 14px auto 0; width: 100%; max-width: 520px; }
+  .pair { display: flex; gap: 12px; }
+  .pair > .card { flex: 1 1 auto; }
+  .pill.off { color: var(--muted); }
   /* tilt pad: drag the knob for any tilt up to TILT_PAD_DEG; let go to level */
   .tiltpad { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 8px;
              color: var(--muted); font-size: 12px; }
@@ -106,10 +109,10 @@
       <span id="tiltv">level</span>
       <button class="b" id="shake" title="Shake the mug for a second (or the S key)">shake</button>
     </div>
-    <div class="msg"><input id="msg" placeholder='Message from the Bot (pushMessage), e.g. {"run":"flags"}'>
-      <button class="b" id="send" title="Send it to the app's mpy_message.onMessage callback">send</button></div>
     <div class="tiltpad"><div id="tpad" title="Drag to tilt by any amount (rim follows the knob); let go to level"><div id="tknob"></div></div>
       <span>drag to tilt<br>any amount, up to 30&deg;</span></div>
+    <div class="msg"><input id="msg" placeholder='Message from the Bot (pushMessage), e.g. {"run":"flags"}'>
+      <button class="b" id="send" title="Send it to the app's mpy_message.onMessage callback">send</button></div>
   </section>
   <aside>
     <div class="card">
@@ -122,11 +125,20 @@
         <button class="b" id="now">Now</button>
       </div>
     </div>
-    <div class="card">
-      <h2>App</h2>
-      <div class="row" style="margin-top:0">
-        <button class="b" id="restart">Restart</button>
-        <button class="b" id="stop">Stop</button>
+    <div class="pair">
+      <div class="card">
+        <h2>App</h2>
+        <div class="row" style="margin-top:0">
+          <button class="b" id="restart">Restart</button>
+          <button class="b" id="stop">Stop</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Mug</h2>
+        <div class="row" style="margin-top:0">
+          <button class="b" id="poweroff" title="Switch the mug off: the app stops and the screen goes dark (what the app saved in NVS stays)">Power off</button>
+          <button class="b" id="poweron" title="Switch it on: the app starts again, as it does on the mug with auto-start on">Power on</button>
+        </div>
       </div>
     </div>
     <div class="card">
@@ -186,6 +198,8 @@ async function poll() {
     $('status').textContent = s.status;
     $('status').className = 'pill ' + st;
     if (s.frame) { draw(s.frame); lastFrame = s.frame; }
+    $('poweroff').disabled = !s.powered;
+    $('poweron').disabled = s.powered;
     fv = s.fv;
     const c = fmt(s.epoch);
     $('clock').firstChild.textContent = c.time;
@@ -300,6 +314,8 @@ $('when').addEventListener('keydown', e => { if (e.key === 'Enter') $('set').cli
 $('now').onclick = () => post('/time', { now: true });
 $('restart').onclick = () => { $('log').replaceChildren(); post('/restart'); };
 $('stop').onclick = () => post('/stop');
+$('poweroff').onclick = () => post('/power', { on: false });
+$('poweron').onclick = () => post('/power', { on: true });
 </script>
 </body>
 </html>
