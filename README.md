@@ -53,6 +53,7 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 | `g_sensor` | `init`, `deinit`, `is_ready`, `get_euler`, `get_attitude`, `get_accel` from the tilt controls (pitch + = rim to the left, roll + = rim away, as on the mug); `get_gyro` and `get_quaternion` at rest; no events |
 | `esp32` | `NVS` only (`set_blob` / `get_blob`, `set_i32` / `get_i32`, `erase_key`, `commit`): kept in memory, survives app restarts and redeploys while mugsim runs |
 | `micropython` | `const` and no-op decorators |
+| `mpy_message` | `onMessage(callback)`: text typed in the page's message box (as a Bot's `pushMessage` would send it) is passed to `callback(text)` the next time the app calls into the device. The real callback's form is undocumented; this is a guess |
 | `gc`, `sys` | `gc.mem_free()` (reports a fixed 8 MB), `sys.print_exception()` |
 
 Each run starts from a fresh temporary copy of `mpy/`, like Studio uploading it to

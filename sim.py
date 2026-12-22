@@ -28,7 +28,7 @@ import fakes  # noqa: E402
 
 REAL_TIME_MODULE = sys.modules["time"]
 SHADOWED = ("micropyxel", "mpy_button", "micropython", "time", "requests", "urequests", "esp32",
-            "g_sensor")
+            "g_sensor", "mpy_message")
 
 
 # --------------------------------------------------------------------------- log
@@ -131,6 +131,7 @@ class Runner:
         sys.modules["requests"] = sys.modules["urequests"] = fakes.make_requests(session)
         sys.modules["esp32"] = fakes.make_esp32(self.nvs)
         sys.modules["g_sensor"] = fakes.make_g_sensor(session, self.tilt)
+        sys.modules["mpy_message"] = fakes.make_mpy_message(session)
         sys.modules["time"] = fakes.make_time(session)
         # Run from a fresh copy of mpy/, like Studio uploading it to the mug: files the
         # app writes (caches, recordings) land in the copy, never in the project.
@@ -257,6 +258,9 @@ def make_handler(runner, ui_path):
                 if s is not None:
                     (s.button.press if body.get("down") else s.button.release)()
                 self._json({"ok": True})
+            elif self.path == "/message":
+                if runner.session is not None:
+                    runner.session.inbox.append(str(body.get("text", "")))
             elif self.path == "/shake":
                 runner.tilt[2] = real_time.monotonic() + max(0.1, min(5.0, float(body.get("seconds", 1.0))))
             elif self.path == "/tilt":

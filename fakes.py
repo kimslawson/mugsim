@@ -93,11 +93,20 @@ class Session:
         self.frame_version = 0
         self.frame_lock = threading.Lock()
         self.button = Touch(self)
+        self.on_message = None     # mpy_message.onMessage's callback
+        self.inbox = []            # messages from the Bot (pushMessage), not yet delivered
 
     # The app thread calls this from every blocking/fake call.
     def check(self):
-        if self.stop_reason is not None and threading.current_thread() is self.thread:
-            raise AppStopped(self.stop_reason)
+        if threading.current_thread() is self.thread:
+            if self.stop_reason is not None:
+                raise AppStopped(self.stop_reason)
+            self.deliver()
+
+    def deliver(self):
+        """Hands waiting messages to the app's onMessage callback (in the app's thread)."""
+        while self.inbox and self.on_message is not None:
+            self.on_message(self.inbox.pop(0))
 
     def in_app(self):
         return threading.current_thread() is self.thread
@@ -790,6 +799,19 @@ def make_g_sensor(session, tilt):
     m.get_accel, m.get_euler, m.get_attitude = get_accel, get_euler, get_attitude
     m.get_gyro = lambda: (0.0, 0.0, 0.0)
     m.get_quaternion = lambda: (1.0, 0.0, 0.0, 0.0)
+    return m
+
+
+def make_mpy_message(session):
+    """Messages from the Bot (rpc.pushMessage): the app registers a callback with
+    onMessage(fn), and fn(text) runs the next time the app calls into the device.
+    (On the mug the callback's exact form is undocumented; this is a guess.)"""
+    m = types.ModuleType("mpy_message")
+
+    def onMessage(callback):
+        session.on_message = callback
+
+    m.onMessage = onMessage
     return m
 
 
