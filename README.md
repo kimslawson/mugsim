@@ -61,6 +61,8 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 | `micropython` | `const` and no-op decorators |
 | `mpy_message` | `onMessage(callback)`: text typed in the page's message box (as a Bot's `pushMessage` would send it) is passed to `callback(text)` the next time the app calls into the device. The real callback's form is undocumented; this is a guess |
 | `mpyvm_event` | `report(code, value, message)`: what an app sends up to the Bot and WebApp. `INFO` goes to the log, in green, as the `mpyVmEvent` they'd get (63 bytes at most, as on the mug); `ERROR` as the `mpyVmError`. The constants are the mug's |
+
+Pages on this computer (`http://localhost:*`) may call `/message` and `/state` too, so an app's WebApp in development can stand in for the Bot: Dialogue's does.
 | `gc`, `sys` | `gc.mem_free()` (reports a fixed 8 MB), `sys.print_exception()` |
 
 Each run starts from a fresh temporary copy of `mpy/`, like Studio uploading it to

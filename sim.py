@@ -12,6 +12,7 @@ import argparse
 import builtins
 import datetime as dt
 import json
+import re
 import os
 import shutil
 import sys
@@ -247,6 +248,11 @@ def make_handler(runner, ui_path):
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
+            # A page on this computer (an app's WebApp in development, say Dialogue's)
+            # may send messages and read the log, as the Bot and WebApp would on a mug.
+            origin = self.headers.get("Origin") or ""
+            if re.match(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$", origin):
+                self.send_header("Access-Control-Allow-Origin", origin)
             self.end_headers()
             self.wfile.write(body)
 
