@@ -802,6 +802,30 @@ def make_g_sensor(session, tilt):
     return m
 
 
+def make_mpyvm_event(log):
+    """mpyvm_event: report(code, value=0, message="") sends an app's event up to the
+    Bot and WebApp. On the mug, INFO arrives as an mpyVmEvent carrying the message
+    (63 bytes at most) and ERROR as an mpyVmError; here they go to the log. The
+    constants are the mug's own (read by inputprobe)."""
+    m = types.ModuleType("mpyvm_event")
+    for name, value in (("INFO", 1), ("HTTP_STATUS", 2), ("DOWNLOAD_PROGRESS", 3),
+                        ("INSTALL_PROGRESS", 4), ("STAGE", 5), ("ERROR", 6)):
+        setattr(m, name, value)
+
+    def report(code, value=0, message=b""):
+        if isinstance(message, str):
+            message = message.encode()
+        message = bytes(message).split(b"\0", 1)[0][:63].decode("utf-8", "ignore")
+        if code == m.INFO:
+            log("mpyVmEvent to the Bot and WebApp: %s" % (message or value))
+        elif code == m.ERROR:
+            log("mpyVmError to the Bot and WebApp: INSTALL_ERROR:%d" % value)
+        return True
+
+    m.report = report
+    return m
+
+
 def make_mpy_message(session):
     """Messages from the Bot (rpc.pushMessage): the app registers a callback with
     onMessage(fn), and fn(text) runs the next time the app calls into the device.

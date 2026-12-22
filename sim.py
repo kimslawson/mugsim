@@ -28,7 +28,7 @@ import fakes  # noqa: E402
 
 REAL_TIME_MODULE = sys.modules["time"]
 SHADOWED = ("micropyxel", "mpy_button", "micropython", "time", "requests", "urequests", "esp32",
-            "g_sensor", "mpy_message")
+            "g_sensor", "mpy_message", "mpyvm_event")
 
 
 # --------------------------------------------------------------------------- log
@@ -161,6 +161,7 @@ class Runner:
         sys.modules["esp32"] = fakes.make_esp32(self.nvs)
         sys.modules["g_sensor"] = fakes.make_g_sensor(session, self.tilt)
         sys.modules["mpy_message"] = fakes.make_mpy_message(session)
+        sys.modules["mpyvm_event"] = fakes.make_mpyvm_event(lambda text: self.log.add(text, "event"))
         sys.modules["time"] = fakes.make_time(session)
         # Run from a fresh copy of mpy/, like Studio uploading it to the mug: files the
         # app writes (caches, recordings) land in the copy, never in the project.
