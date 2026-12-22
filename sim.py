@@ -292,9 +292,15 @@ def make_handler(runner, ui_path):
                     (s.button.press if body.get("down") else s.button.release)()
                 self._json({"ok": True})
             elif self.path == "/message":
-                if runner.session is not None:
-                    runner.session.inbox.append(str(body.get("text", "")))
-                self._json({"ok": True})
+                text = str(body.get("text", ""))
+                if runner.session is not None and runner.status == "running":
+                    runner.session.inbox.append(text)
+                    runner.log.add("Message to the app: %s" % text, "sim")
+                    self._json({"ok": True})
+                else:
+                    runner.log.add("Message not delivered, the app isn't running (Restart starts it): %s"
+                                   % text, "error")
+                    self._json({"ok": False, "error": "the app isn't running"})
             elif self.path == "/shake":
                 runner.tilt[2] = real_time.monotonic() + max(0.1, min(5.0, float(body.get("seconds", 1.0))))
                 self._json({"ok": True})

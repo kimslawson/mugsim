@@ -123,7 +123,7 @@
     </div>
     <div class="tiltpad"><div id="tpad" title="Drag to tilt by any amount (rim follows the knob); let go to level"><div id="tknob"></div></div>
       <span>drag to tilt<br>any amount, up to 30&deg;</span></div>
-    <div class="msg"><input id="msg" placeholder='Message from the Bot (pushMessage), e.g. {"run":"flags"}'>
+    <div class="msg"><input id="msg" placeholder="Message from the Bot (pushMessage), e.g. /run flags. Enter sends, ↑ recalls">
       <button class="b" id="send" title="Send it to the app's mpy_message.onMessage callback">send</button></div>
   </section>
   <aside>
@@ -294,8 +294,25 @@ window.addEventListener('keydown', e => {
 window.addEventListener('keyup', e => { if (tiltKeys[e.code]) tiltOff(tiltKeys[e.code]); });
 window.addEventListener('blur', () => { if (held.size) { held.clear(); sendTilt(); } });
 
-$('send').onclick = () => { const v = $('msg').value; if (v) post('/message', { text: v }); };
-$('msg').addEventListener('keydown', e => { if (e.key === 'Enter') $('send').click(); });
+// Enter (or send) sends; the box empties, and up / down bring back what was sent.
+const sent = [];
+let back = 0;
+$('send').onclick = () => {
+  const v = $('msg').value.trim();
+  if (!v) return;
+  post('/message', { text: v });
+  if (sent[sent.length - 1] !== v) sent.push(v);
+  back = 0;
+  $('msg').value = '';
+};
+$('msg').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('send').click(); }
+  else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && sent.length) {
+    e.preventDefault();
+    back = Math.max(0, Math.min(sent.length, back + (e.key === 'ArrowUp' ? 1 : -1)));
+    $('msg').value = back ? sent[sent.length - back] : '';
+  }
+});
 $('shake').onclick = () => post('/shake', { seconds: 1 });
 window.addEventListener('keydown', e => {
   if (e.code === 'KeyS' && !e.repeat && e.target.tagName !== 'INPUT') post('/shake', { seconds: 1 });
