@@ -1,0 +1,11 @@
+{
+  "name": "pair",
+  "version": "1.0.0",
+  "description": "Two mugs: tap one, and the other lights up in its colour (mugsim's two-mug example)",
+  "dependencies": [
+    { "name": "micropyxel", "version": ">=1.0.0" },
+    { "name": "mpy_button", "version": ">=1.0.0" },
+    { "name": "mpy_message", "version": ">=1.0.0" },
+    { "name": "mpyvm_event", "version": ">=1.0.0" }
+  ]
+}

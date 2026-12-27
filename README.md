@@ -70,8 +70,6 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 | `micropython` | `const` and no-op decorators (so `@micropython.viper` code runs as plain Python: give it `ptr8`/`ptr16`/`ptr32` stand-ins, such as memoryview casts) |
 | `mpy_message` | `onMessage(callback)`: text typed in the page's message box (as a Bot's `pushMessage` would send it) is passed to `callback(text)` the next time the app calls into the device. On the mug (firmware 01.01.0143, 2026-12-23) the callback gets the `pushMessage` text too: the launcher and `mugui.Remote` take the last argument, decoding bytes, and that works |
 | `mpyvm_event` | `report(code, value, message)`: what an app sends up to the Bot and WebApp. `INFO` goes to the log, in green, as the `mpyVmEvent` they'd get (63 bytes at most, as on the mug); `ERROR` as the `mpyVmError`. The constants are the mug's |
-
-Pages on this computer (`http://localhost:*`) may call `/message` and `/state` too, so an app's WebApp in development can stand in for the Bot: Dialogue's does.
 | `gc`, `sys` | `gc.mem_free()` (reports a fixed 8 MB), `sys.print_exception()` |
 
 Each run starts from a fresh temporary copy of `mpy/`, like Studio uploading it to
@@ -80,6 +78,43 @@ the mug, so files the app writes (caches, recordings) never land in your project
 Any other `micropyxel` call (images, tilemaps, sound, BDF fonts) raises
 `NotImplementedError` naming the call. PixelDust, BLE and networking modules
 are not simulated.
+
+## Two mugs at once
+
+Each mugsim is one mug, so run one per mug, each on its own port, and open each page in
+its own window:
+
+```sh
+python3 sim.py examples/pair --port 8732
+python3 sim.py examples/pair --port 8733
+python3 examples/relay.py 8732 8733
+```
+
+On real mugs a Bot sits between them. A mug's `mpyvm_event.report(INFO, ...)` reaches the
+Bot as an `mpyVmEvent`, and the Bot can `pushMessage` another mug, whose
+`mpy_message.onMessage` callback gets the text. With mugsims, `examples/relay.py` plays
+the Bot: every report one mug makes goes, as it is, to all the others, and it prints
+each one it passes on. [examples/pair](examples/pair/mpy/__main__.py) is made for it: tap
+one mug and the other lights up in its colour and counts the pokes (a double tap picks
+another colour). Each mug keeps its own NVS, clock, sound and log. Both clocks follow
+the real time unless you give `--start` (each mugsim's clock starts from it when that
+mugsim starts).
+
+The relay passes reports on blindly, which suits apps whose reports are meant for the
+other mug. If your app's Bot does more (decides who gets what, answers, keeps state),
+write a stand-in that does what your Bot does, using the same calls:
+
+| Call | Does |
+|---|---|
+| `GET /state?since=N&fv=F` | `{"logs": [...], "logseq", "fv", "status", ...}`: the log lines after line `N`, each `{"seq", "t", "kind", "text"}`. A report is a line of kind `"event"` reading `mpyVmEvent to the Bot and WebApp: <message>`. Pass the last `logseq` and `fv` back, so you get only what's new, and no screen image (`frame`) unless it changed |
+| `POST /message` | `{"text": "..."}`: the text goes to the app's `onMessage` callback, as `pushMessage` would send it. Answers `{"ok": true}`, or `{"ok": false, "error": ...}` if the app isn't running |
+| `POST /touch` | `{"down": true}`, then `{"down": false}`: a finger on and off the touch area. A press of 50 ms or more makes a tap, as on the mug |
+| `POST /tilt` | `{"pitch": 0, "roll": 0}`: tip the mug, in degrees (pitch + = rim to the left, roll + = rim away). Leave it at 0, 0 to stand it level |
+| `POST /shake` | `{"seconds": 1}`: shake it |
+
+Pages on this computer (any `http://localhost` port) may make these calls too. So a
+WebApp in development can stand in for the Bot as well, or a test can drive both mugs
+at once.
 
 ## What it can't tell you
 
