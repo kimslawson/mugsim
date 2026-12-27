@@ -45,7 +45,9 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
   **Factory reset** (it asks first) erases what apps saved in NVS and starts the app as on a new
   mug, as removing the mug from your Bubble account does.
 - **Sound**: **Sound on** plays what the app sends through `audio_service` (PCM). Tick
-  *as the mug's speaker* to cut everything under ~800 Hz, as the mug's small speaker does.
+  *as the mug's speaker* to hear it as the mug's small speaker plays it: faint below 1 kHz
+  (about −15 dB at 800 Hz, −28 dB at 500 Hz, −40 dB at 315 Hz, as measured on 2026-12-26)
+  and a little down above 8 kHz.
   **Mic on** lets the app record from your computer's microphone. While it's off, a
   recording hears a made-up "tsk-boom" 0.3 s in.
 - **Log**: everything the app prints, plus tracebacks, stamped with device UTC time.

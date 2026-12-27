@@ -162,7 +162,7 @@
       <div class="row" style="margin-top:0">
         <button class="b" id="sound" title="Play what the app sends to the speaker (audio_service PCM)">Sound off</button>
         <button class="b" id="mic" title="Let the app record from this computer's microphone; off, recordings hear a made-up sound">Mic off</button>
-        <label class="chk" title="Cut everything under ~800 Hz, as the mug's small speaker does"><input type="checkbox" id="mugspk"> as the mug's speaker</label>
+        <label class="chk" title="Shape the sound like the mug's speaker, as measured on 2026-12-26: faint below 1 kHz (-15 dB at 800 Hz, -28 dB at 500 Hz, -40 dB at 315 Hz), a little down above 8 kHz"><input type="checkbox" id="mugspk"> as the mug's speaker</label>
       </div>
       <div class="hint" id="soundhint" style="text-align:left;margin-top:8px"></div>
     </div>
@@ -374,10 +374,15 @@ $('resetask').addEventListener('close', () => {
 // ---- sound: fetch what the app plays and schedule it; the page's mic for recordings
 let actx = null, aseq = -1, anext = 0, apull = 0, recording = false, micOn = false, micNode = null, spk = null;
 function soundGraph() {
-  // the app's sound -> [two 800 Hz high-passes, if "as the mug's speaker"] -> out
-  const a = actx.createBiquadFilter(), b = actx.createBiquadFilter();
-  a.type = b.type = 'highpass'; a.frequency.value = b.frequency.value = 800;
-  a.connect(b); b.connect(actx.destination);
+  // the app's sound -> [the mug's speaker, if "as the mug's speaker"] -> out
+  // Fitted to speakerprobe's measurement (2026-12-26, fw 0143; within ~3 dB from
+  // 315 Hz to 12.5 kHz): two 2nd-order high-passes and a gentle low-pass. Web Audio
+  // takes a high- or low-pass Q in dB: 20*log10 of the usual Q (1.6, 0.5, 0.707).
+  const a = actx.createBiquadFilter(), b = actx.createBiquadFilter(), c = actx.createBiquadFilter();
+  a.type = 'highpass'; a.frequency.value = 1275; a.Q.value = 4.1;
+  b.type = 'highpass'; b.frequency.value = 650; b.Q.value = -6.0;
+  c.type = 'lowpass'; c.frequency.value = 7000; c.Q.value = -3.0;
+  a.connect(b); b.connect(c); c.connect(actx.destination);
   spk = { input: actx.createGain(), hp: a };
   const route = () => { spk.input.disconnect(); spk.input.connect($('mugspk').checked ? a : actx.destination); };
   $('mugspk').onchange = route; route();
