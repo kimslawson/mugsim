@@ -24,6 +24,22 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 `--palette 16` (only that many palette entries accepted; others raise `ValueError`) and
 `--rgb565` (palette colours stored at 5/6/5-bit precision).
 
+## New to this? Step by step
+
+1. **Check that you have Python.** In a terminal (Terminal on a Mac, PowerShell on
+   Windows), type `python3 --version`, or `py --version` on Windows. You need 3.9 or
+   newer. If it's missing, install it from [python.org](https://www.python.org/downloads/).
+2. **Get mugsim.** Either `git clone https://github.com/kimslawson/mugsim`, or on GitHub
+   press **Code → Download ZIP** and unzip it. Then `cd` into the `mugsim` folder.
+3. **Try the example**: `python3 sim.py examples/hello` (on Windows, `py sim.py
+   examples/hello`), and open <http://localhost:8732> in a browser. Click and release the
+   touch pad (or press the space bar) to tap, hold the arrow keys or drag the round tilt
+   pad to tilt, and press S to shake.
+4. **Run your own app.** Give mugsim the folder that has `mpy/__main__.py` in it, such as
+   a PixelMug Studio project: `python3 sim.py path/to/my-app`. Each time you save a file
+   in `mpy/`, the app starts again, as if you'd redeployed it.
+5. **Stop it** with Ctrl+C in the terminal.
+
 ## What you get
 
 - **Display**: the live 32×16 frame, redrawn whenever the app calls `render_graphics()`
@@ -117,6 +133,35 @@ write a stand-in that does what your Bot does, using the same calls:
 Pages on this computer (any `http://localhost` port) may make these calls too. So a
 WebApp in development can stand in for the Bot as well, or a test can drive both mugs
 at once.
+
+## FAQ
+
+**Do I need a mug, PixelMug Studio or an account?** No. mugsim needs only Python and your
+app's `mpy/` folder. It's for trying things before they go to the mug, not instead of
+it.
+
+**It works in mugsim. Why not on the mug?** The usual reasons are speed (the mug is
+about 200 times slower), memory, and MicroPython differences: see *What it can't tell
+you* below. On the mug, every loop also needs a short pause (`time.sleep_ms`), or Studio
+loses touch with the mug and the app stops.
+
+**"Address already in use".** Another mugsim (or something else) has port 8732. Use
+`--port 8733`, and open that port instead.
+
+**I can't hear anything.** Browsers stay silent until you click: press **Sound on**.
+Tick *as the mug's speaker* to hear it as faint in the bass as the mug is.
+
+**Does it run my Bot or WebApp?** No, only `mpy/`. Type into the message box what your Bot
+would send with `pushMessage`; what the app reports goes to the log.
+
+**Can my app go online?** Yes: `requests` makes real network calls from your computer.
+
+**Will it change my project?** No. Each run uses a fresh copy of `mpy/`, and no
+`__pycache__` lands in it.
+
+**Can I control it from a script?** Yes: the page talks to mugsim over plain HTTP, and so
+can you (see *Two mugs at once* for the calls). [mugreel](https://github.com/kimslawson/mugreel)
+is the easier way to script a whole scene.
 
 ## What it can't tell you
 
