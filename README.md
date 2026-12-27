@@ -44,6 +44,10 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
   on the mug); **Power on** starts it again, as the mug does with auto-start on.
   **Factory reset** (it asks first) erases what apps saved in NVS and starts the app as on a new
   mug, as removing the mug from your Bubble account does.
+- **Sound**: **Sound on** plays what the app sends through `audio_service` (PCM). Tick
+  *as the mug's speaker* to cut everything under ~800 Hz, as the mug's small speaker does.
+  **Mic on** lets the app record from your computer's microphone. While it's off, a
+  recording hears a made-up "tsk-boom" 0.3 s in.
 - **Log**: everything the app prints, plus tracebacks, stamped with device UTC time.
 - **Redeploy on save**: changing anything under `mpy/` restarts the app, like
   Studio's Restart agent with auto-run on. **Restart** and **Stop** do it by hand.
@@ -58,7 +62,8 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 | `requests` / `urequests` | `request`, `get`, `post`, … with `status_code`, `text`, `content`, `json()`, `close()`: real network calls through urllib (HTTP/1.1, unlike the device's HTTP/1.0) |
 | `g_sensor` | `init`, `deinit`, `is_ready`, `get_euler`, `get_attitude`, `get_accel` from the tilt controls (pitch + = rim to the left, roll + = rim away, as on the mug); `get_gyro` and `get_quaternion` at rest; no events |
 | `esp32` | `NVS` only (`set_blob` / `get_blob`, `set_i32` / `get_i32`, `erase_key`, `commit`): kept in memory, survives app restarts and redeploys while mugsim runs |
-| `micropython` | `const` and no-op decorators |
+| `audio_service` | S1 Pro audio: `init`, `deinit`, `configure`, `poll`, `on`, `get_event`, `wait_event`, `stats`, `get_playback_queue_depths`; PCM `player` (`play`, `open_stream`, `write`/`writev` with a 200 ms queue that drains in real time, so a full one raises `EAGAIN` as on the mug, `end`, `drain`, `cancel`, `state`) and PCM `recorder` (16 kHz, `sink="queue"` or `"event"`). No Opus, VAD or spectrum analyser |
+| `micropython` | `const` and no-op decorators (so `@micropython.viper` code runs as plain Python: give it `ptr8`/`ptr16`/`ptr32` stand-ins, such as memoryview casts) |
 | `mpy_message` | `onMessage(callback)`: text typed in the page's message box (as a Bot's `pushMessage` would send it) is passed to `callback(text)` the next time the app calls into the device. On the mug (firmware 01.01.0143, 2026-12-23) the callback gets the `pushMessage` text too: the launcher and `mugui.Remote` take the last argument, decoding bytes, and that works |
 | `mpyvm_event` | `report(code, value, message)`: what an app sends up to the Bot and WebApp. `INFO` goes to the log, in green, as the `mpyVmEvent` they'd get (63 bytes at most, as on the mug); `ERROR` as the `mpyVmError`. The constants are the mug's |
 
@@ -69,8 +74,8 @@ Each run starts from a fresh temporary copy of `mpy/`, like Studio uploading it 
 the mug, so files the app writes (caches, recordings) never land in your project.
 
 Any other `micropyxel` call (images, tilemaps, sound, BDF fonts) raises
-`NotImplementedError` naming the call. Audio Service, PixelDust, BLE and
-networking modules are not simulated.
+`NotImplementedError` naming the call. PixelDust, BLE and networking modules
+are not simulated.
 
 ## What it can't tell you
 

@@ -29,7 +29,7 @@ import fakes  # noqa: E402
 
 REAL_TIME_MODULE = sys.modules["time"]
 SHADOWED = ("micropyxel", "mpy_button", "micropython", "time", "requests", "urequests", "esp32",
-            "g_sensor", "mpy_message", "mpyvm_event")
+            "g_sensor", "mpy_message", "mpyvm_event", "audio_service")
 
 
 # --------------------------------------------------------------------------- log
@@ -81,6 +81,48 @@ class AppStdout:
         sys.__stdout__.flush()
 
 
+# --------------------------------------------------------------------------- sound
+
+class AudioHub:
+    """What the app plays (audio_service PCM, 48 kHz), for the page to fetch and
+    play, and what the page's microphone hears (16 kHz), for the app to record."""
+
+    KEEP = 100          # chunks kept for the page (a couple of seconds)
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.chunks, self.seq = [], 0
+        self.mic, self.mic_at = bytearray(), 0.0
+
+    def play(self, pcm, start=None):
+        with self.lock:
+            self.seq += 1
+            self.chunks.append((self.seq, pcm))
+            del self.chunks[:-self.KEEP]
+
+    def since(self, seq):
+        """(PCM played after seq, the latest seq). A new listener (seq < 0) starts now."""
+        with self.lock:
+            if seq < 0:
+                return b"", self.seq
+            return b"".join(c for n, c in self.chunks if n > seq), self.seq
+
+    def hear(self, pcm):
+        with self.lock:
+            self.mic += pcm
+            del self.mic[:-16000 * 2 * 3 // 10]          # never more than 0.3 s behind
+            self.mic_at = real_time.monotonic()
+
+    def mic_read(self, n):
+        """n samples from the page's microphone, or None when it isn't on."""
+        with self.lock:
+            if real_time.monotonic() - self.mic_at > 1.0:
+                return None
+            take = bytes(self.mic[:2 * n])
+            del self.mic[:2 * n]
+        return take.ljust(2 * n, b"\0")
+
+
 # --------------------------------------------------------------------------- runner
 
 class Runner:
@@ -96,6 +138,7 @@ class Runner:
         self.session = None
         self.status = "stopped"
         self.powered = True     # the Mug card's Power off / Power on
+        self.audio = AudioHub()
         self.lock = threading.Lock()
         fakes.install_global_shims()
         sys.stdout = AppStdout(self)
@@ -163,6 +206,8 @@ class Runner:
         sys.modules["g_sensor"] = fakes.make_g_sensor(session, self.tilt)
         sys.modules["mpy_message"] = fakes.make_mpy_message(session)
         sys.modules["mpyvm_event"] = fakes.make_mpyvm_event(lambda text: self.log.add(text, "event"))
+        session.audio = sys.modules["audio_service"] = fakes.make_audio_service(
+            session, self.audio.play, self.audio.mic_read)
         sys.modules["time"] = fakes.make_time(session)
         # Run from a fresh copy of mpy/, like Studio uploading it to the mug: files the
         # app writes (caches, recordings) land in the copy, never in the project.
@@ -276,7 +321,11 @@ def make_handler(runner, ui_path):
                 out = {"status": runner.status, "speed": runner.clock.speed,
                        "epoch": runner.clock.epoch(), "logs": lines, "logseq": seq,
                        "project": os.path.basename(os.path.dirname(runner.mpy)),
-                       "pressed": bool(s and s.button.pressed), "fv": -1, "powered": runner.powered}
+                       "pressed": bool(s and s.button.pressed), "fv": -1, "powered": runner.powered,
+                       "audio": runner.audio.seq, "recording": False}
+                if s is not None and getattr(s, "audio", None) is not None:
+                    rec = s.audio.state["rec"]
+                    out["recording"] = rec is not None and rec.st == "recording"
                 if s is not None:
                     with s.frame_lock:
                         out["fv"] = s.frame_version
@@ -284,10 +333,25 @@ def make_handler(runner, ui_path):
                             out["frame"] = s.frame.hex()
                 self._json(out)
                 return
+            if path == "/audio":
+                params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+                body, seq = runner.audio.since(int(params.get("since", -1)))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Seq", str(seq))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self._json({"error": "not found"}, 404)
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
+            if self.path == "/mic":                     # 16 kHz PCM from the page's microphone
+                runner.audio.hear(self.rfile.read(length))
+                self._json({"ok": True})
+                return
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:

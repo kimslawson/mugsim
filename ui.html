@@ -98,7 +98,10 @@
   .log div { white-space: pre-wrap; word-break: break-word; }
   .log .t { color: var(--muted); margin-right: 6px; }
   .log .sim { color: var(--accent); } .log .error { color: var(--err); }
-  .log .event { color: #7fe0a0; }   /* mpyvm_event reports: what the Bot and WebApp hear */
+  .log .event { color: #7fe0a0; }
+  label.chk { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }
+  label.chk input { flex: none; }
+  button.b.rec { background: var(--err); border-color: var(--err); color: #1a0d0d; }   /* mpyvm_event reports: what the Bot and WebApp hear */
 </style>
 </head>
 <body>
@@ -153,6 +156,15 @@
           <button class="b danger" id="reset" title="Erase what apps saved in NVS and start the app as on a new mug (asks first)">Factory reset</button>
         </div>
       </div>
+    </div>
+    <div class="card">
+      <h2>Sound (audio_service)</h2>
+      <div class="row" style="margin-top:0">
+        <button class="b" id="sound" title="Play what the app sends to the speaker (audio_service PCM)">Sound off</button>
+        <button class="b" id="mic" title="Let the app record from this computer's microphone; off, recordings hear a made-up sound">Mic off</button>
+        <label class="chk" title="Cut everything under ~800 Hz, as the mug's small speaker does"><input type="checkbox" id="mugspk"> as the mug's speaker</label>
+      </div>
+      <div class="hint" id="soundhint" style="text-align:left;margin-top:8px"></div>
     </div>
     <div class="card">
       <h2>Device log</h2>
@@ -221,6 +233,7 @@ async function poll() {
     $('status').textContent = s.status;
     $('status').className = 'pill ' + st;
     if (s.frame) { draw(s.frame); lastFrame = s.frame; }
+    soundState(s);
     $('poweroff').disabled = !s.powered;
     $('poweron').disabled = s.powered;
     fv = s.fv;
@@ -358,6 +371,71 @@ $('reset').onclick = () => { $('resetask').returnValue = ''; $('resetask').showM
 $('resetask').addEventListener('close', () => {
   if ($('resetask').returnValue === 'reset') post('/factory-reset');
 });
+// ---- sound: fetch what the app plays and schedule it; the page's mic for recordings
+let actx = null, aseq = -1, anext = 0, apull = 0, recording = false, micOn = false, micNode = null, spk = null;
+function soundGraph() {
+  // the app's sound -> [two 800 Hz high-passes, if "as the mug's speaker"] -> out
+  const a = actx.createBiquadFilter(), b = actx.createBiquadFilter();
+  a.type = b.type = 'highpass'; a.frequency.value = b.frequency.value = 800;
+  a.connect(b); b.connect(actx.destination);
+  spk = { input: actx.createGain(), hp: a };
+  const route = () => { spk.input.disconnect(); spk.input.connect($('mugspk').checked ? a : actx.destination); };
+  $('mugspk').onchange = route; route();
+}
+async function pullAudio() {
+  if (!actx) return;
+  try {
+    const r = await fetch(`/audio?since=${aseq}`);
+    const buf = await r.arrayBuffer();
+    aseq = Number(r.headers.get('X-Seq'));
+    if (buf.byteLength >= 2) {
+      const pcm = new Int16Array(buf), ab = actx.createBuffer(1, pcm.length, 48000), ch = ab.getChannelData(0);
+      for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+      const now = actx.currentTime;
+      if (anext < now + 0.02 || anext > now + 0.6) anext = now + 0.12;   // start (or catch up) with a little slack
+      const src = actx.createBufferSource(); src.buffer = ab; src.connect(spk.input); src.start(anext);
+      anext += ab.duration;
+    }
+  } catch (e) {}
+  apull = setTimeout(pullAudio, 40);
+}
+$('sound').onclick = async () => {
+  if (actx) { clearTimeout(apull); actx.close(); actx = null; aseq = -1; $('sound').textContent = 'Sound off';
+              $('sound').classList.remove('on'); return; }
+  actx = new AudioContext(); soundGraph(); aseq = -1; anext = 0;
+  $('sound').textContent = 'Sound on'; $('sound').classList.add('on');
+  pullAudio();
+};
+$('mic').onclick = async () => {
+  if (micOn) { micOn = false; if (micNode) micNode.disconnect(); micNode = null; $('mic').textContent = 'Mic off';
+               $('mic').classList.remove('on', 'rec'); return; }
+  if (!actx) await $('sound').onclick();
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true } }); }
+  catch (e) { $('soundhint').textContent = 'No microphone: ' + e.message; return; }
+  const src = actx.createMediaStreamSource(stream), proc = actx.createScriptProcessor(4096, 1, 1);
+  const ratio = actx.sampleRate / 16000;
+  proc.onaudioprocess = ev => {
+    if (!micOn || !recording) return;
+    const x = ev.inputBuffer.getChannelData(0), n = Math.floor(x.length / ratio), out = new Int16Array(n);
+    for (let i = 0; i < n; i++) {                      // average down to 16 kHz
+      let acc = 0, a = Math.floor(i * ratio), b = Math.floor((i + 1) * ratio);
+      for (let j = a; j < b; j++) acc += x[j];
+      out[i] = Math.max(-32767, Math.min(32767, acc / (b - a) * 32767));
+    }
+    fetch('/mic', { method: 'POST', body: out.buffer }).catch(() => {});
+  };
+  src.connect(proc); proc.connect(actx.destination);    // (outputs silence; the node needs a destination)
+  micNode = proc; micOn = true; $('mic').textContent = 'Mic on'; $('mic').classList.add('on');
+};
+function soundState(s) {
+  recording = !!s.recording;
+  $('mic').classList.toggle('rec', micOn && recording);
+  $('soundhint').textContent = recording ? (micOn ? 'The app is recording from your microphone.'
+                                                   : 'The app is recording: it hears a made-up sound (turn the mic on for yours).')
+                                         : (s.audio && !actx ? 'The app is playing sound: turn Sound on to hear it.' : '');
+}
+
 $('poweroff').onclick = () => post('/power', { on: false });
 $('poweron').onclick = () => post('/power', { on: true });
 </script>

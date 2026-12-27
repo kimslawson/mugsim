@@ -1,8 +1,8 @@
 """Stand-ins for the PixelMug firmware modules, for running MPY apps on a desktop.
 
 Device class: PixelMug S1 (32x16 display, bottom touch area). Covers
-`micropyxel` drawing/palette/run loop/events, `mpy_button`, and the MicroPython
-`time` extras, all driven by a virtual clock that can run faster than real time.
+`micropyxel` drawing/palette/run loop/events, `mpy_button`, `audio_service`
+(PCM playback and recording), and the MicroPython `time` extras, all driven by a virtual clock that can run faster than real time.
 
 mugreel (demo GIFs) carries a copy of this file and supplies its own Session; the
 hooks for that are Session.monotonic() and Session.add_sounds().
@@ -562,6 +562,323 @@ def make_micropyxel(session):
         return unsupported
 
     m.__getattr__ = __getattr__
+    return m
+
+
+# --------------------------------------------------------------------------- audio_service
+
+_VOICE = []
+
+
+def stand_in_voice(rate=16000, seconds=4):
+    """What the simulated microphone hears when there's no real one: quiet room
+    noise, and 0.3 s in, someone saying "tsk-boom" into the mug (a click and a
+    falling hum, made up here). PCM bytes from the start of the recording."""
+    if _VOICE:
+        return _VOICE[0]
+    import random
+    n = rate * seconds
+    r = random.Random(7)
+    out = bytearray(2 * n)
+    for i in range(n):
+        t = i / rate - 0.3
+        v = r.uniform(-1, 1) * 60
+        if 0 <= t < 0.6:
+            v += r.uniform(-1, 1) * 9000 * math.exp(-t / 0.01)                       # the click
+            if t > 0.05:
+                u = t - 0.05
+                v += 14000 * math.exp(-u / 0.12) * math.sin(2 * math.pi * (180 * u + 300 * (1 - math.exp(-u / 0.05)) * 0.05))
+                v += 5000 * math.exp(-u / 0.08) * math.sin(2 * math.pi * 1100 * u)
+        out[2 * i:2 * i + 2] = int(max(-32767, min(32767, v))).to_bytes(2, "little", signed=True)
+    _VOICE.append(bytes(out))
+    return _VOICE[0]
+
+
+def make_audio_service(session, out=None, mic=None, queue_ms=200):
+    """The firmware's audio_service (S1 Pro): PCM playback and recording. What the
+    app plays goes to out(pcm, start) as it's submitted: 48 kHz mono 16-bit
+    little-endian bytes, and when (clock ms) the speaker gets to them; the playback queue drains in real time on the session's clock and
+    holds queue_ms, so a full queue raises EAGAIN like the mug's. Recording gives
+    16 kHz PCM from mic(n) (n samples: n * 2 bytes back, or None for none), else
+    stand_in_voice(). Opus and the spectrum analyser aren't simulated."""
+    m = types.ModuleType("audio_service")
+    now = session.clock.ticks_ms
+    st = {"on": False, "input": False, "output": False, "volume": 70, "gain": 1.0,
+          "events": [], "handlers": {}, "next_id": 1, "play": None, "rec": None}
+
+    def need(flag, what):
+        session.check()
+        if not st["on"] or not st[flag]:
+            raise OSError(1, "audio_service: %s needs audio.init(%s=True)" % (what, "enable_" + flag))
+
+    def event(kind, data):
+        st["events"].append({"type": kind, "t": int(now()), "data": data})
+
+    class PlaySession:
+        def __init__(self):
+            self.sid = st["next_id"]
+            st["next_id"] += 1
+            self.st, self.until, self.ending = "playing", now(), False
+            st["play"] = self
+
+        def _queued(self):
+            return max(0.0, self.until - now())
+
+        def write(self, data, wait=True):
+            if self.ending or self.st != "playing":
+                raise OSError(22, "audio_service: the session has ended")
+            data = bytes(data)
+            if len(data) % 2:
+                raise ValueError("PCM needs whole 16-bit samples")
+            ms = len(data) / 96.0
+            while self._queued() + ms > max(queue_ms, ms):
+                if not wait:
+                    raise OSError(11, "EAGAIN")
+                session.sleep_ms(5)
+            start = max(self.until, now())
+            self.until = start + ms
+            if out is not None and st["volume"]:
+                out(data, start)
+            return True
+
+        def writev(self, chunks, wait=True):
+            n = 0
+            for c in chunks:
+                try:
+                    self.write(c, wait)
+                except OSError:
+                    break
+                n += 1
+            return n
+
+        def end(self):
+            self.ending = True
+
+        def drain(self, timeout_ms=None):
+            self.ending = True
+            limit = None if timeout_ms is None or timeout_ms < 0 else now() + timeout_ms
+            while self.state() == "draining" and (limit is None or now() < limit):
+                session.sleep_ms(5)
+
+        def join(self):
+            self.drain()
+
+        def cancel(self):
+            if self.st in ("playing", "draining"):
+                self._finish("canceled")
+
+        def _finish(self, how):
+            self.st = how
+            event("play_end", {"session_id": self.sid, "reason": how})
+            if st["play"] is self:
+                st["play"] = None
+
+        def state(self):
+            if self.ending and self.st == "playing":
+                self.st = "draining"
+            if self.st == "draining" and self._queued() <= 0:
+                self._finish("ended")
+            return self.st
+
+        def id(self):
+            return self.sid
+
+        def error(self):
+            return None
+
+    class Player:
+        def __init__(self, fmt, sample_rate=48000, frame_ms=60):
+            if fmt != "pcm":
+                raise NotImplementedError("mugsim: only PCM playback is simulated")
+            if sample_rate != 48000:
+                raise ValueError("audio_service plays 48 kHz PCM only")
+
+        def open_stream(self, mode="replace"):
+            need("output", "playback")
+            if st["play"] is not None:
+                st["play"].cancel()
+            return PlaySession()
+
+        def play(self, data, mode="replace", blocking=False):
+            s = self.open_stream()
+            s.write(data, wait=True)
+            s.end()
+            if blocking:
+                s.drain()
+            return s
+
+        def stop(self):
+            if st["play"] is not None:
+                st["play"].cancel()
+
+        def drain(self):
+            if st["play"] is not None:
+                st["play"].drain()
+
+    class RecordSession:
+        def __init__(self, sink, frame_ms):
+            self.sid = st["next_id"]
+            st["next_id"] += 1
+            self.sink, self.frame = sink, 16 * frame_ms
+            self.start, self.taken, self.st = now(), 0, "recording"
+            st["rec"] = self
+
+        def _due(self):
+            """Frames the microphone has filled by now."""
+            heard = int((now() - self.start) * 16) // self.frame
+            return heard - self.taken // self.frame
+
+        def _frame(self):
+            n = self.frame
+            pcm = mic(n) if mic is not None else None
+            if pcm is None:
+                pcm = stand_in_voice()[2 * self.taken:2 * (self.taken + n)]
+            pcm = bytes(pcm)[:2 * n].ljust(2 * n, b"\0")
+            if st["gain"] != 1.0:
+                pcm = b"".join(int(max(-32767, min(32767, int.from_bytes(pcm[i:i + 2], "little", signed=True)
+                                                    * st["gain"]))).to_bytes(2, "little", signed=True)
+                               for i in range(0, len(pcm), 2))
+            f = {"timestamp": self.taken, "payload": pcm}
+            self.taken += n
+            return f
+
+        def read(self, timeout_ms=0):
+            session.check()
+            if self.sink != "queue":
+                raise RuntimeError("read() is for sink='queue'")
+            if self.st not in ("recording", "stopping"):
+                return None
+            if self._due() <= 0 and timeout_ms:
+                session.sleep_ms(1000.0 * self.frame / 16000 if timeout_ms < 0 else
+                                 min(timeout_ms, 1000.0 * self.frame / 16000))
+            if self._due() <= 0:
+                if self.st == "stopping":
+                    self._finish("ended")
+                return None
+            return self._frame()
+
+        def stop(self):
+            if self.st == "recording":
+                self.st = "stopping"
+
+        def drain(self, timeout_ms=None):
+            self.stop()
+            self._finish("ended")
+
+        def cancel(self):
+            if self.st in ("recording", "stopping"):
+                self._finish("canceled")
+
+        def _finish(self, how):
+            self.st = how
+            event("record_end", {"session_id": self.sid, "reason": how})
+
+        def close(self):
+            if st["rec"] is self:
+                st["rec"] = None
+
+        def state(self):
+            return self.st
+
+        def id(self):
+            return self.sid
+
+    class Recorder:
+        def __init__(self, fmt, sample_rate=16000, frame_ms=60):
+            if fmt != "pcm":
+                raise NotImplementedError("mugsim: only PCM recording is simulated")
+            self.frame_ms = frame_ms
+
+        def start(self, sink="queue"):
+            need("input", "recording")
+            if st["rec"] is not None and st["rec"].st in ("recording", "stopping"):
+                raise RuntimeError("a recording is already running")
+            return RecordSession(sink, self.frame_ms)
+
+    class Audio:
+        def init(self, *, enable_input, enable_output, with_opus_encoder, with_opus_decoder):
+            session.check()
+            if not st["on"]:
+                st.update(on=True, input=bool(enable_input), output=bool(enable_output))
+
+        def deinit(self):
+            if st["play"] is not None:
+                st["play"].cancel()
+            st.update(on=False, input=False, output=False, play=None, rec=None, events=[], handlers={})
+
+        def configure(self, *, output_volume=None, input_gain=None):
+            if output_volume is not None:
+                if not 0 <= output_volume <= 100:
+                    raise ValueError("output_volume is 0..100")
+                st["volume"] = int(output_volume)
+            if input_gain is not None:
+                st["gain"] = float(input_gain)
+
+        def player(self, fmt, sample_rate=48000, frame_ms=60):
+            return Player(fmt, sample_rate, frame_ms)
+
+        def recorder(self, fmt, sample_rate=16000, frame_ms=60):
+            return Recorder(fmt, sample_rate, frame_ms)
+
+        def spectrum_analyzer(self, *a, **k):
+            raise NotImplementedError("mugsim: the spectrum analyser is not simulated")
+
+        def poll(self):
+            session.check()
+            if st["play"] is not None:
+                st["play"].state()
+            r = st["rec"]
+            if r is not None and r.sink == "event":
+                while r.st == "recording" and r._due() > 0:
+                    f = r._frame()
+                    event("record_frame", {"session_id": r.sid, "timestamp": f["timestamp"], "format": "pcm",
+                                           "payload": f["payload"]})
+            handlers, n = st["handlers"], 0
+            keep = []
+            for e in st["events"]:
+                if e["type"] in handlers:
+                    handlers[e["type"]](e)
+                    n += 1
+                else:
+                    keep.append(e)
+            st["events"] = keep
+            return n
+
+        def on(self, name, callback):
+            if name not in ("vad", "error", "play_end", "record_frame", "record_end"):
+                raise ValueError("unknown event %r" % name)
+            if callback is None:
+                st["handlers"].pop(name, None)
+            elif not callable(callback):
+                raise ValueError("callback must be callable")
+            else:
+                st["handlers"][name] = callback
+
+        def get_event(self):
+            return st["events"].pop(0) if st["events"] else None
+
+        def wait_event(self, type=None, timeout_ms=None):
+            limit = None if timeout_ms is None or timeout_ms < 0 else now() + timeout_ms
+            while True:
+                self.poll()
+                for i, e in enumerate(st["events"]):
+                    if type is None or e["type"] == type:
+                        return st["events"].pop(i)
+                if limit is not None and now() >= limit:
+                    return None
+                session.sleep_ms(5)
+
+        def stats(self):
+            p = st["play"]
+            return {"output_volume": st["volume"], "input_gain": st["gain"],
+                    "playback_queue_ms": int(p._queued()) if p else 0}
+
+        def get_playback_queue_depths(self):
+            p = st["play"]
+            return (int(p._queued() // 20) if p else 0), 0
+
+    m.audio = Audio()
+    m.state = st
     return m
 
 
