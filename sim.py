@@ -128,7 +128,7 @@ class AudioHub:
 class Runner:
     def __init__(self, project, clock, palette_size=fakes.PALETTE_SIZE, rgb565=False):
         self.palette_size, self.rgb565 = palette_size, rgb565
-        self.tilt = [0.0, 0.0, 0.0]  # [pitch, roll] degrees (tilt controls), shake until (monotonic)
+        self.tilt = [0.0, 0.0, 0.0, 0.0, None]  # pitch, roll (degrees), shake until (monotonic), yaw, a turn under way
         self.nvs = {}  # simulated NVS: survives app restarts, like the real one survives redeploys
         self.mpy = os.path.join(os.path.abspath(project), "mpy")
         if not os.path.isfile(os.path.join(self.mpy, "__main__.py")):
@@ -381,6 +381,11 @@ def make_handler(runner, ui_path):
                 self._json({"ok": True})
             elif self.path == "/power":
                 runner.power(bool(body.get("on")))
+                self._json({"ok": True})
+            elif self.path == "/turn":
+                deg = max(-1080.0, min(1080.0, float(body.get("degrees", 360))))
+                secs = max(0.1, min(10.0, float(body.get("seconds", 2.0))))
+                runner.tilt[4] = (real_time.monotonic(), secs, deg)
                 self._json({"ok": True})
             elif self.path == "/tilt":
                 runner.tilt[0] = max(-90.0, min(90.0, float(body.get("pitch", 0))))

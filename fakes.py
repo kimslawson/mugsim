@@ -1304,7 +1304,21 @@ def make_g_sensor(session, tilt):
 
     def get_euler():
         session.check()
-        return 0.0, float(tilt[0]), float(tilt[1])          # yaw, pitch, roll
+        return yaw(), float(tilt[0]), float(tilt[1])        # yaw, pitch, roll
+
+    def yaw():
+        """tilt[3] is the mug's turn on the table; tilt[4] a turn under way:
+        (start, seconds, degrees), on the monotonic clock (like a shake)."""
+        if len(tilt) < 5:
+            return 0.0
+        if tilt[4]:
+            start, secs, deg = tilt[4]
+            f = min(1.0, (_rt.monotonic() - start) / secs)
+            if f >= 1.0:
+                tilt[3], tilt[4] = (tilt[3] + deg) % 360.0, None
+            else:
+                return (tilt[3] + deg * f) % 360.0
+        return float(tilt[3]) % 360.0
 
     def get_attitude():
         session.check()

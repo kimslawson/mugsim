@@ -39,7 +39,8 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 - **Tilt**: drag the round pad under the mug to tip it any amount up to 30°, or hold the
   arrow keys (or the tilt buttons) to tip it 25°: ← / → rim to the left / right (pitch),
   ↑ / ↓ rim away from / toward you (roll). Let go and it stands level. **Shake** (or the S key)
-  shakes it for a second. Apps read it through the fake `g_sensor`.
+  shakes it for a second. **Turn** (or the T key) turns it a full circle on the table over
+  2 s, its yaw (mugui's `"spin"`). Apps read it through the fake `g_sensor`.
 - **Messages**: the box under the tilt pad sends text to the app as its Bot's `pushMessage` would
   (see `mpy_message` below).
 - **Mug**: **Power off** stops the app and darkens the screen (what it saved in NVS stays, as
@@ -64,7 +65,7 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 | `mpy_button` | `get`, `get_event`, `clear`, `available`, `is_pressed`, `stats` |
 | `time` | `gmtime`, `localtime` (= UTC, like the device), `mktime`, `time`, `sleep`, `sleep_ms`, `sleep_us`, `ticks_ms`, `ticks_us`, `ticks_diff`, `ticks_add` |
 | `requests` / `urequests` | `request`, `get`, `post`, … with `status_code`, `text`, `content`, `json()`, `close()`: real network calls through urllib (HTTP/1.1, unlike the device's HTTP/1.0) |
-| `g_sensor` | `init`, `deinit`, `is_ready`, `get_euler`, `get_attitude`, `get_accel` from the tilt controls (pitch + = rim to the left, roll + = rim away, as on the mug); `get_gyro` and `get_quaternion` at rest; no events |
+| `g_sensor` | `init`, `deinit`, `is_ready`, `get_euler`, `get_attitude`, `get_accel` from the tilt controls (pitch + = rim to the left, roll + = rim away, as on the mug), and yaw from the turn control; `get_gyro` and `get_quaternion` at rest; no events |
 | `esp32` | `NVS` only (`set_blob` / `get_blob`, `set_i32` / `get_i32`, `erase_key`, `commit`): kept in memory, survives app restarts and redeploys while mugsim runs |
 | `audio_service` | S1 Pro audio: `init`, `deinit`, `configure`, `poll`, `on`, `get_event`, `wait_event`, `stats`, `get_playback_queue_depths`; PCM `player` (`play`, `open_stream`, `write`/`writev` with a 200 ms queue that drains in real time, so a full one raises `EAGAIN` as on the mug, `end`, `drain`, `cancel`, `state`) and PCM `recorder` (16 kHz, `sink="queue"` or `"event"`). `input_gain` starts at 25, as on the mug (`stats()` reports it), and 25 leaves the microphone as it comes: other gains scale it by gain / 25, clipping as they go. Opus `player` and `recorder` too, with a stand-in codec: mugsim's "Opus" packets are 8-bit mu-law (`fakes.opus_encode` / `opus_decode`), so an app's Opus code runs, but real Opus packets are refused. As on the mug, Opus recording gives packets only through `sink="event"` (with `"queue"`, `read()` gives nothing), and each `poll()` hands over at most one frame. A simple `spectrum_analyzer` with the firmware's API (`enable_dump_input`/`_output`, `enable_on_pcm`, `get_bands_u8`, `get_spectrum_major_peak_hz`, `read_audio_input`/`_output`): Goertzel filters on 16 log-spaced bands, close in spirit to the mug's bars, not in exact scale. No VAD |
 | `micropython` | `const` and no-op decorators (so `@micropython.viper` code runs as plain Python: give it `ptr8`/`ptr16`/`ptr32` stand-ins, such as memoryview casts) |
@@ -111,6 +112,7 @@ write a stand-in that does what your Bot does, using the same calls:
 | `POST /touch` | `{"down": true}`, then `{"down": false}`: a finger on and off the touch area. A press of 50 ms or more makes a tap, as on the mug |
 | `POST /tilt` | `{"pitch": 0, "roll": 0}`: tip the mug, in degrees (pitch + = rim to the left, roll + = rim away). Leave it at 0, 0 to stand it level |
 | `POST /shake` | `{"seconds": 1}`: shake it |
+| `POST /turn` | `{"degrees": 360, "seconds": 2}`: turn it round on the table, smoothly (its yaw) |
 
 Pages on this computer (any `http://localhost` port) may make these calls too. So a
 WebApp in development can stand in for the Bot as well, or a test can drive both mugs
