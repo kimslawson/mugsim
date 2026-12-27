@@ -677,7 +677,7 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
     heights are close in spirit, not in exact scale."""
     m = types.ModuleType("audio_service")
     now = session.clock.ticks_ms
-    st = {"on": False, "input": False, "output": False, "volume": 70, "gain": 1.0,
+    st = {"on": False, "input": False, "output": False, "volume": 70, "gain": 25.0,
           "events": [], "handlers": {}, "next_id": 1, "play": None, "rec": None,
           "enc": False, "dec": False, "dump_in": False, "dump_out": False,
           "obs_in": bytearray(), "obs_out": [], "fft": None}
@@ -824,9 +824,12 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
             if pcm is None:
                 pcm = stand_in_voice()[2 * self.taken:2 * (self.taken + n)]
             pcm = bytes(pcm)[:2 * n].ljust(2 * n, b"\0")
-            if st["gain"] != 1.0:
+            if st["gain"] != 25.0:
+                # input_gain starts at 25 on the mug (fw 0143, audio.stats(), 2026-12-26), so
+                # mugsim takes 25 as the microphone as it comes and scales by gain / 25.
+                k = st["gain"] / 25.0
                 pcm = b"".join(int(max(-32767, min(32767, int.from_bytes(pcm[i:i + 2], "little", signed=True)
-                                                    * st["gain"]))).to_bytes(2, "little", signed=True)
+                                                    * k))).to_bytes(2, "little", signed=True)
                                for i in range(0, len(pcm), 2))
             if st["dump_in"]:
                 st["obs_in"] = (st["obs_in"] + pcm)[-2 * 4096:]
@@ -843,6 +846,14 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
             if self.sink != "queue":
                 raise RuntimeError("read() is for sink='queue'")
             if self.st not in ("recording", "stopping"):
+                return None
+            if self.fmt == "opus":
+                # On the mug (fw 0143, 2026-12-27) Opus through sink="queue" gave read()
+                # nothing at all; sink="event" with a record_frame callback works.
+                if not st.get("opus_queue_warned"):
+                    st["opus_queue_warned"] = True
+                    print("mugsim: Opus recording with sink='queue' gives nothing on the mug; "
+                          "use sink='event' and a record_frame callback")
                 return None
             if self._due() <= 0 and timeout_ms:
                 session.sleep_ms(1000.0 * self.frame / 16000 if timeout_ms < 0 else
@@ -1018,7 +1029,8 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
                 st["play"].state()
             r = st["rec"]
             if r is not None and r.sink == "event":
-                while r.st == "recording" and r._due() > 0:
+                # At most one frame a poll, as on the mug: poll several times a frame.
+                if r.st == "recording" and r._due() > 0:
                     f = r._frame()
                     event("record_frame", {"session_id": r.sid, "timestamp": f["timestamp"], "format": r.fmt,
                                            "payload": f["payload"]})
