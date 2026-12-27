@@ -594,17 +594,93 @@ def stand_in_voice(rate=16000, seconds=4):
     return _VOICE[0]
 
 
+OPUS_TAG = b"mOp"        # mugsim's stand-in Opus packet: this, then mu-law samples at 16 kHz
+
+
+def _mulaw_byte(x):
+    sign = 0x80 if x < 0 else 0
+    x = min(32635, abs(x)) + 132
+    exp = min(7, (x >> 7).bit_length() - 1)
+    return ~(sign | (exp << 4) | ((x >> (exp + 3)) & 0x0F)) & 0xFF
+
+
+_MULAW = []
+for _b in range(256):
+    _u = ~_b & 0xFF
+    _t = (((_u & 0x0F) << 3) + 132) << ((_u >> 4) & 7)
+    _MULAW.append((132 - _t) if _u & 0x80 else (_t - 132))
+
+
+def opus_encode(pcm16):
+    """mugsim's stand-in Opus packet for 16 kHz mono 16-bit PCM (see make_audio_service)."""
+    b = bytes(pcm16)
+    return OPUS_TAG + bytes(_mulaw_byte(int.from_bytes(b[i:i + 2], "little", signed=True))
+                            for i in range(0, len(b) - 1, 2))
+
+
+def opus_decode(packet):
+    """A stand-in Opus packet back to 48 kHz mono 16-bit PCM, as the mug's decoder gives."""
+    packet = bytes(packet)
+    if not packet.startswith(OPUS_TAG):
+        raise ValueError("mugsim plays only its own stand-in Opus packets (from its recorder), "
+                         "not real Opus")
+    s16 = [_MULAW[c] for c in packet[len(OPUS_TAG):]]
+    out = bytearray()
+    for i, a in enumerate(s16):
+        b = s16[i + 1] if i + 1 < len(s16) else a
+        for k in (0, 1, 2):
+            out += int(a + (b - a) * k // 3).to_bytes(2, "little", signed=True)
+    return bytes(out)
+
+
+def _samples(pcm):
+    b = bytes(pcm)
+    return [int.from_bytes(b[i:i + 2], "little", signed=True) for i in range(0, len(b) - 1, 2)]
+
+
+def _bands(samples, rate, count, top, noise, amplitude):
+    """Bar heights 0..top for `count` log-spaced bands (Goertzel filters, Hann window)."""
+    n = len(samples)
+    if n < 64:
+        return None
+    lo, hi = 120.0, min(rate / 2.0 * 0.9, 7000.0)
+    win = [0.5 - 0.5 * math.cos(2 * math.pi * i / (n - 1)) for i in range(n)]
+    xs = [s * w for s, w in zip(samples, win)]
+    out = bytearray(count)
+    for k in range(count):
+        f = lo * (hi / lo) ** ((k + 0.5) / count)
+        c = 2 * math.cos(2 * math.pi * f / rate)
+        s1 = s2 = 0.0
+        for x in xs:
+            s0 = x + c * s1 - s2
+            s2, s1 = s1, s0
+        mag = math.sqrt(max(0.0, s1 * s1 + s2 * s2 - c * s1 * s2)) / (n / 4.0) / 32768.0
+        db = 20 * math.log10(mag + 1e-9)
+        v = (db + 66.0) / 60.0 * amplitude - (1.0 - noise) * 0.25
+        out[k] = int(max(0.0, min(1.0, v)) * top)
+    return out
+
+
 def make_audio_service(session, out=None, mic=None, queue_ms=200):
     """The firmware's audio_service (S1 Pro): PCM playback and recording. What the
     app plays goes to out(pcm, start) as it's submitted: 48 kHz mono 16-bit
     little-endian bytes, and when (clock ms) the speaker gets to them; the playback queue drains in real time on the session's clock and
     holds queue_ms, so a full queue raises EAGAIN like the mug's. Recording gives
     16 kHz PCM from mic(n) (n samples: n * 2 bytes back, or None for none), else
-    stand_in_voice(). Opus and the spectrum analyser aren't simulated."""
+    stand_in_voice().
+
+    Opus: mugsim has no Opus codec, so its "Opus" packets are a stand-in (OPUS_TAG,
+    then the frame as 8-bit mu-law at 16 kHz): the recorder makes them and the
+    player plays them, so an app's Opus code runs, but packets from a real mug (or
+    a real encoder) are refused. The spectrum analyser is a simple one (Goertzel
+    filters on 16 log-spaced bands) that follows the firmware's API; its bar
+    heights are close in spirit, not in exact scale."""
     m = types.ModuleType("audio_service")
     now = session.clock.ticks_ms
     st = {"on": False, "input": False, "output": False, "volume": 70, "gain": 1.0,
-          "events": [], "handlers": {}, "next_id": 1, "play": None, "rec": None}
+          "events": [], "handlers": {}, "next_id": 1, "play": None, "rec": None,
+          "enc": False, "dec": False, "dump_in": False, "dump_out": False,
+          "obs_in": bytearray(), "obs_out": [], "fft": None}
 
     def need(flag, what):
         session.check()
@@ -615,7 +691,8 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
         st["events"].append({"type": kind, "t": int(now()), "data": data})
 
     class PlaySession:
-        def __init__(self):
+        def __init__(self, fmt="pcm"):
+            self.fmt = fmt
             self.sid = st["next_id"]
             st["next_id"] += 1
             self.st, self.until, self.ending = "playing", now(), False
@@ -627,6 +704,12 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
         def write(self, data, wait=True):
             if self.ending or self.st != "playing":
                 raise OSError(22, "audio_service: the session has ended")
+            if self.fmt == "opus":
+                if isinstance(data, (list, tuple)):
+                    for packet in data:
+                        self.write(packet, wait)
+                    return True
+                data = opus_decode(data)
             data = bytes(data)
             if len(data) % 2:
                 raise ValueError("PCM needs whole 16-bit samples")
@@ -639,6 +722,9 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
             self.until = start + ms
             if out is not None and st["volume"]:
                 out(data, start)
+            if st["dump_out"]:
+                st["obs_out"] = [c for c in st["obs_out"] if c[0] + len(c[1]) / 96.0 > now() - 500]
+                st["obs_out"].append((start, data))
             return True
 
         def writev(self, chunks, wait=True):
@@ -688,16 +774,19 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
 
     class Player:
         def __init__(self, fmt, sample_rate=48000, frame_ms=60):
-            if fmt != "pcm":
-                raise NotImplementedError("mugsim: only PCM playback is simulated")
+            if fmt not in ("pcm", "opus"):
+                raise ValueError("format is 'pcm' or 'opus'")
             if sample_rate != 48000:
-                raise ValueError("audio_service plays 48 kHz PCM only")
+                raise ValueError("audio_service plays 48 kHz only")
+            self.fmt = fmt
 
         def open_stream(self, mode="replace"):
             need("output", "playback")
+            if self.fmt == "opus" and not st["dec"]:
+                raise OSError(1, "audio_service: Opus playback needs audio.init(with_opus_decoder=True)")
             if st["play"] is not None:
                 st["play"].cancel()
-            return PlaySession()
+            return PlaySession(self.fmt)
 
         def play(self, data, mode="replace", blocking=False):
             s = self.open_stream()
@@ -716,9 +805,10 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
                 st["play"].drain()
 
     class RecordSession:
-        def __init__(self, sink, frame_ms):
+        def __init__(self, sink, frame_ms, fmt="pcm"):
             self.sid = st["next_id"]
             st["next_id"] += 1
+            self.fmt, self.frame_ms = fmt, frame_ms
             self.sink, self.frame = sink, 16 * frame_ms
             self.start, self.taken, self.st = now(), 0, "recording"
             st["rec"] = self
@@ -738,7 +828,13 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
                 pcm = b"".join(int(max(-32767, min(32767, int.from_bytes(pcm[i:i + 2], "little", signed=True)
                                                     * st["gain"]))).to_bytes(2, "little", signed=True)
                                for i in range(0, len(pcm), 2))
-            f = {"timestamp": self.taken, "payload": pcm}
+            if st["dump_in"]:
+                st["obs_in"] = (st["obs_in"] + pcm)[-2 * 4096:]
+            if self.fmt == "opus":
+                f = {"timestamp": self.taken, "sample_rate": 16000, "frame_ms": self.frame_ms,
+                     "payload": opus_encode(pcm)}
+            else:
+                f = {"timestamp": self.taken, "payload": pcm}
             self.taken += n
             return f
 
@@ -785,26 +881,118 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
 
     class Recorder:
         def __init__(self, fmt, sample_rate=16000, frame_ms=60):
-            if fmt != "pcm":
-                raise NotImplementedError("mugsim: only PCM recording is simulated")
-            self.frame_ms = frame_ms
+            if fmt not in ("pcm", "opus"):
+                raise ValueError("format is 'pcm' or 'opus'")
+            self.fmt, self.frame_ms = fmt, frame_ms
 
         def start(self, sink="queue"):
             need("input", "recording")
+            if self.fmt == "opus" and not st["enc"]:
+                raise OSError(1, "audio_service: Opus recording needs audio.init(with_opus_encoder=True)")
             if st["rec"] is not None and st["rec"].st in ("recording", "stopping"):
                 raise RuntimeError("a recording is already running")
-            return RecordSession(sink, self.frame_ms)
+            return RecordSession(sink, self.frame_ms, self.fmt)
+
+    class SpectrumAnalyzer:
+        def __init__(self, fft_size=None, sample_rate=None, pcm_ringbuf_cap=None):
+            if fft_size is not None and (not isinstance(fft_size, int) or fft_size <= 0):
+                raise ValueError("fft_size must be a positive integer")
+            self.fft = fft_size or 512
+            self.rate = float(sample_rate or 16000.0)
+            self.fps = 30
+
+        def enable_dump_input(self, on):
+            st["dump_in"] = bool(on)
+            if on:
+                st["obs_in"] = bytearray()
+
+        def enable_dump_output(self, on):
+            st["dump_out"] = bool(on)
+            if on:
+                st["obs_out"] = []
+
+        def enable_on_pcm(self, source):
+            if source not in (1, 2):
+                raise ValueError("enable_on_pcm takes 1 (input) or 2 (output)")
+            st["fft"] = source
+            return True
+
+        def disable(self):
+            st["fft"] = None
+
+        def set_fps(self, fps):
+            self.fps = max(1, min(60, int(fps)))
+
+        def _now_samples(self):
+            if st["fft"] == 1:
+                return _samples(st["obs_in"][-2 * self.fft:]) if st["dump_in"] else []
+            if st["fft"] == 2 and st["dump_out"]:
+                t, n, got = now(), self.fft, []
+                for start, pcm in st["obs_out"]:
+                    end = int((t - start) * 48)            # samples of this chunk heard by now
+                    if end > 0:
+                        got += _samples(pcm[:2 * min(end, len(pcm) // 2)])
+                return got[-n:] if t < max((s + len(p) / 96.0) for s, p in st["obs_out"]) + 20 \
+                    else []
+            return []
+
+        def get_bands_u8(self, max_height, noise=0.8, amplitude=1.5):
+            if not 1 <= max_height <= 255:
+                raise ValueError("max_height is 1..255")
+            got = self._now_samples()
+            return _bands(got, self.rate, 16, max_height, noise, amplitude) if got else None
+
+        def get_bands_u8_into(self, out, max_height, noise=0.8, amplitude=1.5):
+            bars = self.get_bands_u8(max_height, noise, amplitude)
+            if bars is None:
+                return 0
+            out[:16] = bars
+            return 16
+
+        def get_spectrum_major_peak_hz(self):
+            bars = self.get_bands_u8(255)
+            if not bars or not max(bars):
+                return None
+            k = max(range(16), key=lambda i: bars[i])
+            hi = min(self.rate / 2.0 * 0.9, 7000.0)
+            return 120.0 * (hi / 120.0) ** ((k + 0.5) / 16)
+
+        def audio_input_available(self):
+            return len(st["obs_in"]) // 2
+
+        def read_audio_input(self, n):
+            if n <= 0:
+                raise ValueError("n must be positive")
+            if len(st["obs_in"]) < 2 * n:
+                return None
+            got, st["obs_in"] = bytearray(st["obs_in"][:2 * n]), st["obs_in"][2 * n:]
+            return got
+
+        def audio_output_available(self):
+            return sum(len(p) for _, p in st["obs_out"]) // 2
+
+        def read_audio_output(self, n):
+            if n <= 0:
+                raise ValueError("n must be positive")
+            got = bytearray(b"".join(p for _, p in st["obs_out"]))
+            if len(got) < 2 * n:
+                return None
+            st["obs_out"] = []
+            return got[:2 * n]
 
     class Audio:
         def init(self, *, enable_input, enable_output, with_opus_encoder, with_opus_decoder):
             session.check()
             if not st["on"]:
-                st.update(on=True, input=bool(enable_input), output=bool(enable_output))
+                st.update(on=True, input=bool(enable_input), output=bool(enable_output),
+                          enc=bool(with_opus_encoder), dec=bool(with_opus_decoder))
 
         def deinit(self):
             if st["play"] is not None:
                 st["play"].cancel()
-            st.update(on=False, input=False, output=False, play=None, rec=None, events=[], handlers={})
+            st.update(on=False, input=False, output=False, play=None, rec=None, events=[], handlers={},
+                      enc=False, dec=False, dump_in=False, dump_out=False, obs_in=bytearray(), obs_out=[],
+                      fft=None)
 
         def configure(self, *, output_volume=None, input_gain=None):
             if output_volume is not None:
@@ -820,8 +1008,9 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
         def recorder(self, fmt, sample_rate=16000, frame_ms=60):
             return Recorder(fmt, sample_rate, frame_ms)
 
-        def spectrum_analyzer(self, *a, **k):
-            raise NotImplementedError("mugsim: the spectrum analyser is not simulated")
+        def spectrum_analyzer(self, *, fft_size=None, sample_rate=None, pcm_ringbuf_cap=None):
+            need("output" if st["output"] else "input", "the spectrum analyser")
+            return SpectrumAnalyzer(fft_size, sample_rate, pcm_ringbuf_cap)
 
         def poll(self):
             session.check()
@@ -831,7 +1020,7 @@ def make_audio_service(session, out=None, mic=None, queue_ms=200):
             if r is not None and r.sink == "event":
                 while r.st == "recording" and r._due() > 0:
                     f = r._frame()
-                    event("record_frame", {"session_id": r.sid, "timestamp": f["timestamp"], "format": "pcm",
+                    event("record_frame", {"session_id": r.sid, "timestamp": f["timestamp"], "format": r.fmt,
                                            "payload": f["payload"]})
             handlers, n = st["handlers"], 0
             keep = []
