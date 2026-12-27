@@ -59,7 +59,7 @@ Options: `--port 8732`, `--speed 60` (virtual clock multiplier), `--start 2026-1
 | `g_sensor` | `init`, `deinit`, `is_ready`, `get_euler`, `get_attitude`, `get_accel` from the tilt controls (pitch + = rim to the left, roll + = rim away, as on the mug); `get_gyro` and `get_quaternion` at rest; no events |
 | `esp32` | `NVS` only (`set_blob` / `get_blob`, `set_i32` / `get_i32`, `erase_key`, `commit`): kept in memory, survives app restarts and redeploys while mugsim runs |
 | `micropython` | `const` and no-op decorators |
-| `mpy_message` | `onMessage(callback)`: text typed in the page's message box (as a Bot's `pushMessage` would send it) is passed to `callback(text)` the next time the app calls into the device. The real callback's form is undocumented; this is a guess |
+| `mpy_message` | `onMessage(callback)`: text typed in the page's message box (as a Bot's `pushMessage` would send it) is passed to `callback(text)` the next time the app calls into the device. On the mug (firmware 01.01.0143, 2026-12-23) the callback gets the `pushMessage` text too: the launcher and `mugui.Remote` take the last argument, decoding bytes, and that works |
 | `mpyvm_event` | `report(code, value, message)`: what an app sends up to the Bot and WebApp. `INFO` goes to the log, in green, as the `mpyVmEvent` they'd get (63 bytes at most, as on the mug); `ERROR` as the `mpyVmError`. The constants are the mug's |
 
 Pages on this computer (`http://localhost:*`) may call `/message` and `/state` too, so an app's WebApp in development can stand in for the Bot: Dialogue's does.

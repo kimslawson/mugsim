@@ -829,7 +829,8 @@ def make_mpyvm_event(log):
 def make_mpy_message(session):
     """Messages from the Bot (rpc.pushMessage): the app registers a callback with
     onMessage(fn), and fn(text) runs the next time the app calls into the device.
-    (On the mug the callback's exact form is undocumented; this is a guess.)"""
+    (On the mug, firmware 01.01.0143, the callback gets the pushMessage text:
+    confirmed 2026-12-23 by the launcher, which takes the last argument.)"""
     m = types.ModuleType("mpy_message")
 
     def onMessage(callback):
