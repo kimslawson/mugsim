@@ -196,7 +196,9 @@ class Runner:
             self.log.add("App did not stop within 3 s (busy loop without sleep?)", "sim")
 
     def _run(self, session):
-        self.log.add("Program started (%s)" % self.mpy, "sim")
+        home = os.path.expanduser("~")
+        shown = "~" + self.mpy[len(home):] if self.mpy.startswith(home + os.sep) else self.mpy
+        self.log.add("Program started (%s)" % shown, "sim")    # ~ keeps names out of screenshots
         before = set(sys.modules)
         sys.modules["micropyxel"] = fakes.make_micropyxel(session)
         sys.modules["mpy_button"] = session.button.module()

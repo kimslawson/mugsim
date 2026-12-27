@@ -5,6 +5,8 @@ without the mug. It runs your unmodified `mpy/__main__.py` in desktop Python wit
 fake firmware modules, and shows the 32×16 display, the touch area, the clock and
 the device log in a browser page. It needs Python 3.9 or newer and nothing else.
 
+![mugsim running the hello example: confetti after a shake, the marble rolled into the corner by a tilt, with the clock, app, mug, sound and log controls beside it](screenshot.png)
+
 ```sh
 git clone https://github.com/kimslawson/mugsim && cd mugsim
 python3 sim.py examples/hello
